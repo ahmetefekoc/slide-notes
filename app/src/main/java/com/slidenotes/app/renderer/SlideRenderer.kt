@@ -1,6 +1,8 @@
 package com.slidenotes.app.renderer
 
 import android.graphics.*
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import android.text.Layout
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -11,7 +13,9 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.UnderlineSpan
+import android.util.LruCache
 import com.slidenotes.app.model.*
+import java.io.File
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.min
@@ -19,43 +23,169 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Decodes and caches slide media bitmaps to avoid repeated decoding during 60/120fps animations.
+ * Decodes and caches slide media bitmaps AND renders native Android PDF pages on demand
+ * via android.graphics.pdf.PdfRenderer (native PDFium).
  */
-class SlideBitmapCache(private val media: Map<String, ByteArray>) {
-    private val cache = HashMap<String, Bitmap?>()
+class SlideBitmapCache(
+    private val media: Map<String, ByteArray>,
+    pdfCachePath: String? = null
+) {
+    private val cache = LruCache<String, Bitmap>(24)
+    private var pdfFd: ParcelFileDescriptor? = null
+    private var pdfRenderer: PdfRenderer? = null
+
+    init {
+        if (!pdfCachePath.isNullOrBlank()) {
+            try {
+                val file = File(pdfCachePath)
+                if (file.exists()) {
+                    pdfFd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    pdfRenderer = pdfFd?.let { PdfRenderer(it) }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun getBitmap(path: String): Bitmap? {
-        if (cache.containsKey(path)) return cache[path]
+        cache.get(path)?.let { if (!it.isRecycled) return it }
+
+        if (path.startsWith("pdf://page/")) {
+            val pageIdx = path.removePrefix("pdf://page/").toIntOrNull() ?: return null
+            val bmp = renderPdfPage(pageIdx) ?: return null
+            cache.put(path, bmp)
+            return bmp
+        }
+
         val bytes = media[path] ?: return null
         val bmp = try {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
         } catch (_: Exception) {
             null
         }
-        cache[path] = bmp
+        if (bmp != null) {
+            cache.put(path, bmp)
+        }
         return bmp
     }
 
+    @Synchronized
+    private fun renderPdfPage(pageIndex: Int): Bitmap? {
+        val renderer = pdfRenderer ?: return null
+        if (pageIndex < 0 || pageIndex >= renderer.pageCount) return null
+        return try {
+            renderer.openPage(pageIndex).use { page ->
+                // Render at crisp high-DPI (~2160px on longest side) for sharp zooming
+                val maxDim = 2160f
+                val scale = (maxDim / maxOf(page.width, page.height).coerceAtLeast(1)).coerceIn(1.5f, 3.5f)
+                val outW = (page.width * scale).roundToInt().coerceAtLeast(1)
+                val outH = (page.height * scale).roundToInt().coerceAtLeast(1)
+                val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bitmap)
+                canvas.drawColor(Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bitmap
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun clear() {
-        cache.values.forEach { it?.recycle() }
-        cache.clear()
+        cache.evictAll()
+        try {
+            pdfRenderer?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            pdfFd?.close()
+        } catch (_: Exception) {
+        }
+        pdfRenderer = null
+        pdfFd = null
     }
 }
 
 /**
- * Hardware-accelerated Android Canvas renderer for Slide models with animation support.
+ * Hardware-accelerated Android Canvas renderer for Slide models (PPTX, PPT, PDF) with animation support.
  */
 object SlideCanvasRenderer {
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val templateLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFD5DCE6.toInt()
+    }
+    private val templateMarginPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFCA5A5.toInt()
+    }
+    private val templateDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF94A3B8.toInt()
+    }
+
+    /**
+     * Renders a crisp thumbnail Bitmap of a slide/PDF page (including user-added images!)
+     * for visual previews in the slide drawer and Home cover cards.
+     */
+    fun renderThumbnail(
+        slide: Slide,
+        aspectRatio: Float,
+        slideWidthPt: Float,
+        bitmapCache: SlideBitmapCache,
+        thumbWidthPx: Int = 300,
+        userImages: List<UserImageOverlay> = emptyList()
+    ): Bitmap {
+        val safeAspect = aspectRatio.coerceIn(0.4f, 2.5f)
+        val w = thumbWidthPx.coerceIn(120, 480)
+        val h = (w / safeAspect).roundToInt().coerceIn(80, 480)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val logicalW = 1280f
+        val logicalH = logicalW / safeAspect
+        canvas.save()
+        canvas.scale(w.toFloat() / logicalW, h.toFloat() / logicalH)
+        drawSlide(
+            canvas = canvas,
+            slide = slide,
+            slideWidth = logicalW,
+            slideHeight = logicalH,
+            slideWidthPt = slideWidthPt,
+            bitmapCache = bitmapCache,
+            animationModeEnabled = false,
+            completedStepCount = slide.animationSteps.size,
+            activeStepIndex = -1,
+            activeStepProgress = 1f
+        )
+        canvas.restore()
+
+        // Draw user-inserted images directly onto the thumbnail preview
+        for (img in userImages) {
+            try {
+                val imgBmp = BitmapFactory.decodeFile(img.filePath) ?: continue
+                val dst = RectF(
+                    img.left * w,
+                    img.top * h,
+                    (img.left + img.width) * w,
+                    (img.top + img.height) * h
+                )
+                canvas.drawBitmap(imgBmp, null, dst, bitmapPaint)
+                imgBmp.recycle()
+            } catch (_: Exception) {
+            }
+        }
+        return bmp
+    }
 
     fun drawSlide(
         canvas: Canvas,
         slide: Slide,
         slideWidth: Float,
         slideHeight: Float,
+        slideWidthPt: Float,
         bitmapCache: SlideBitmapCache,
         animationModeEnabled: Boolean,
         completedStepCount: Int,
@@ -63,9 +193,15 @@ object SlideCanvasRenderer {
         activeStepProgress: Float
     ) {
         if (slideWidth <= 1f || slideHeight <= 1f) return
+        val safeWidthPt = slideWidthPt.coerceIn(360f, 2000f)
 
-        // 1. Background
+        // 1. Background (includes PDF page bitmaps!)
         drawBackground(canvas, slide.background, slideWidth, slideHeight, bitmapCache)
+
+        // 1.5 Page Template (Lined / Grid / Dotted)
+        if (slide.pageTemplate != PageTemplate.BLANK) {
+            drawPageTemplate(canvas, slide.pageTemplate, slideWidth, slideHeight)
+        }
 
         // 2. Elements in z-order with animation evaluation
         for (element in slide.elements) {
@@ -113,13 +249,74 @@ object SlideCanvasRenderer {
 
             val rect = RectF(left, top, left + width, top + height)
             when (element) {
-                is SlideElement.Shape -> drawShape(canvas, element, rect, slideWidth, bitmapCache)
+                is SlideElement.Shape -> drawShape(canvas, element, rect, slideWidth, safeWidthPt, bitmapCache)
                 is SlideElement.Image -> drawImage(canvas, element, rect, bitmapCache)
-                is SlideElement.Connector -> drawConnector(canvas, element, rect, slideWidth)
-                is SlideElement.Table -> drawTable(canvas, element, rect, slideWidth)
+                is SlideElement.Connector -> drawConnector(canvas, element, rect, slideWidth, safeWidthPt)
+                is SlideElement.Table -> drawTable(canvas, element, rect, slideWidth, safeWidthPt)
             }
 
             canvas.restoreToCount(saveCount)
+        }
+    }
+
+    private fun drawPageTemplate(
+        canvas: Canvas,
+        template: PageTemplate,
+        w: Float,
+        h: Float
+    ) {
+        val lineStroke = (w / 1100f).coerceIn(1f, 2.5f)
+        templateLinePaint.strokeWidth = lineStroke
+        templateMarginPaint.strokeWidth = lineStroke * 1.15f
+
+        when (template) {
+            PageTemplate.BLANK -> return
+            PageTemplate.LINED_NARROW, PageTemplate.LINED_MEDIUM, PageTemplate.LINED_WIDE -> {
+                val spacing = when (template) {
+                    PageTemplate.LINED_NARROW -> w * 0.032f
+                    PageTemplate.LINED_MEDIUM -> w * 0.046f
+                    else -> w * 0.064f
+                }
+                val topMargin = h * 0.07f
+                var y = topMargin
+                while (y < h - spacing * 0.4f) {
+                    canvas.drawLine(0f, y, w, y, templateLinePaint)
+                    y += spacing
+                }
+                // Classic subtle notebook vertical margin line
+                val marginX = w * 0.095f
+                canvas.drawLine(marginX, 0f, marginX, h, templateMarginPaint)
+            }
+            PageTemplate.GRID_NARROW, PageTemplate.GRID_MEDIUM, PageTemplate.GRID_WIDE -> {
+                val cell = when (template) {
+                    PageTemplate.GRID_NARROW -> w * 0.026f
+                    PageTemplate.GRID_MEDIUM -> w * 0.040f
+                    else -> w * 0.058f
+                }
+                var x = cell
+                while (x < w) {
+                    canvas.drawLine(x, 0f, x, h, templateLinePaint)
+                    x += cell
+                }
+                var y = cell
+                while (y < h) {
+                    canvas.drawLine(0f, y, w, y, templateLinePaint)
+                    y += cell
+                }
+            }
+            PageTemplate.DOTTED -> {
+                val step = w * 0.036f
+                val dotRadius = (w / 620f).coerceIn(1.4f, 3.2f)
+                var y = step
+                while (y < h - step * 0.3f) {
+                    var x = step
+                    while (x < w - step * 0.3f) {
+                        canvas.drawCircle(x, y, dotRadius, templateDotPaint)
+                        x += step
+                    }
+                    y += step
+                }
+            }
         }
     }
 
@@ -167,11 +364,11 @@ object SlideCanvasRenderer {
         shape: SlideElement.Shape,
         rect: RectF,
         slideWidth: Float,
+        slideWidthPt: Float,
         bitmapCache: SlideBitmapCache
     ) {
         val path = buildGeometryPath(shape.geometry, rect)
 
-        // Fill
         when (val fill = shape.fill) {
             is FillStyle.Solid -> {
                 fillPaint.shader = null
@@ -203,18 +400,16 @@ object SlideCanvasRenderer {
             FillStyle.None -> {}
         }
 
-        // Stroke
         shape.stroke?.let { st ->
             strokePaint.color = st.color
-            strokePaint.strokeWidth = (st.widthPt * slideWidth / 720f).coerceAtLeast(1f)
+            strokePaint.strokeWidth = (st.widthPt * slideWidth / slideWidthPt).coerceAtLeast(1f)
             strokePaint.pathEffect = if (st.dashed) DashPathEffect(floatArrayOf(12f, 8f), 0f) else null
             canvas.drawPath(path, strokePaint)
             strokePaint.pathEffect = null
         }
 
-        // Rich Text
         shape.text?.let { richText ->
-            drawRichText(canvas, richText, rect, slideWidth)
+            drawRichText(canvas, richText, rect, slideWidth, slideWidthPt)
         }
     }
 
@@ -247,10 +442,11 @@ object SlideCanvasRenderer {
         canvas: Canvas,
         cxn: SlideElement.Connector,
         rect: RectF,
-        slideWidth: Float
+        slideWidth: Float,
+        slideWidthPt: Float
     ) {
         strokePaint.color = cxn.stroke.color
-        strokePaint.strokeWidth = (cxn.stroke.widthPt * slideWidth / 720f).coerceAtLeast(1.5f)
+        strokePaint.strokeWidth = (cxn.stroke.widthPt * slideWidth / slideWidthPt).coerceAtLeast(1.5f)
         strokePaint.pathEffect = if (cxn.stroke.dashed) DashPathEffect(floatArrayOf(12f, 8f), 0f) else null
         canvas.drawLine(rect.left, rect.top, rect.right, rect.bottom, strokePaint)
         strokePaint.pathEffect = null
@@ -293,7 +489,8 @@ object SlideCanvasRenderer {
         canvas: Canvas,
         table: SlideElement.Table,
         rect: RectF,
-        slideWidth: Float
+        slideWidth: Float,
+        slideWidthPt: Float
     ) {
         var curY = rect.top
         for (row in table.rows) {
@@ -313,10 +510,10 @@ object SlideCanvasRenderer {
                     canvas.drawRect(cellRect, fillPaint)
                 }
                 strokePaint.color = cell.borderColor
-                strokePaint.strokeWidth = (slideWidth / 960f).coerceAtLeast(1f)
+                strokePaint.strokeWidth = (slideWidth / slideWidthPt).coerceAtLeast(1f)
                 canvas.drawRect(cellRect, strokePaint)
 
-                drawRichText(canvas, cell.text, cellRect, slideWidth)
+                drawRichText(canvas, cell.text, cellRect, slideWidth, slideWidthPt)
 
                 curX += cellW
                 colIdx += span
@@ -325,27 +522,26 @@ object SlideCanvasRenderer {
         }
     }
 
-    private fun drawRichText(
-        canvas: Canvas,
+    private data class MeasuredParagraph(
+        val layout: StaticLayout?,
+        val indentPx: Float,
+        val spaceBeforePx: Float,
+        val spaceAfterPx: Float,
+        val emptyHeightPx: Float
+    )
+
+    private fun buildParagraphLayouts(
         richText: RichText,
-        rect: RectF,
-        slideWidth: Float
-    ) {
-        if (richText.paragraphs.isEmpty()) return
-        val padL = slideWidth * richText.paddingLeftRatio
-        val padT = slideWidth * richText.paddingTopRatio
-        val padR = slideWidth * richText.paddingRightRatio
-        val padB = slideWidth * richText.paddingBottomRatio
-        val availW = (rect.width() - padL - padR).roundToInt().coerceAtLeast(16)
-        val availH = (rect.height() - padT - padB).coerceAtLeast(8f)
-
-        // PowerPoint standard 10in = 720pt width -> scale factor from pt to current slideWidth px
-        val ptScale = slideWidth / 720f
-
-        val layouts = mutableListOf<Pair<StaticLayout, Float>>()
+        availW: Int,
+        ptScale: Float
+    ): Pair<List<MeasuredParagraph>, Float> {
+        val result = mutableListOf<MeasuredParagraph>()
         var totalHeight = 0f
 
         for (para in richText.paragraphs) {
+            val spcBef = para.spaceBeforePt * ptScale
+            val spcAft = para.spaceAfterPt * ptScale
+
             val ssb = SpannableStringBuilder()
             val indentPx = (para.level * 14f * ptScale).roundToInt()
 
@@ -355,7 +551,7 @@ object SlideCanvasRenderer {
                 ssb.append(para.bullet).append(" ")
                 val end = ssb.length
                 ssb.setSpan(
-                    AbsoluteSizeSpan((firstRun.fontSizePt * ptScale).roundToInt().coerceAtLeast(8), false),
+                    AbsoluteSizeSpan((firstRun.fontSizePt * ptScale).roundToInt().coerceAtLeast(6), false),
                     start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
                 ssb.setSpan(ForegroundColorSpan(firstRun.color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -366,7 +562,7 @@ object SlideCanvasRenderer {
                 ssb.append(run.text)
                 val end = ssb.length
                 if (end > start) {
-                    val sizePx = (run.fontSizePt * ptScale).roundToInt().coerceAtLeast(8)
+                    val sizePx = (run.fontSizePt * ptScale).roundToInt().coerceAtLeast(6)
                     ssb.setSpan(AbsoluteSizeSpan(sizePx, false), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     ssb.setSpan(ForegroundColorSpan(run.color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     val style = when {
@@ -388,12 +584,14 @@ object SlideCanvasRenderer {
             }
 
             if (ssb.isEmpty()) {
-                totalHeight += 10f * ptScale
+                val emptyH = 8f * ptScale
+                result.add(MeasuredParagraph(null, 0f, spcBef, 0f, emptyH))
+                totalHeight += spcBef + emptyH
                 continue
             }
 
             val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 16f * ptScale
+                textSize = 14f * ptScale
                 color = ColorUtil.DARK_TEXT
             }
             val align = when (para.alignment) {
@@ -408,8 +606,41 @@ object SlideCanvasRenderer {
                 .setIncludePad(false)
                 .build()
 
-            layouts.add(sl to indentPx.toFloat())
-            totalHeight += sl.height + (para.spaceAfterPt * ptScale)
+            result.add(MeasuredParagraph(sl, indentPx.toFloat(), spcBef, spcAft, 0f))
+            totalHeight += spcBef + sl.height + spcAft
+        }
+
+        return result to totalHeight
+    }
+
+    private fun drawRichText(
+        canvas: Canvas,
+        richText: RichText,
+        rect: RectF,
+        slideWidth: Float,
+        slideWidthPt: Float
+    ) {
+        if (richText.paragraphs.isEmpty()) return
+        val padL = slideWidth * richText.paddingLeftRatio
+        val padT = slideWidth * richText.paddingTopRatio
+        val padR = slideWidth * richText.paddingRightRatio
+        val padB = slideWidth * richText.paddingBottomRatio
+        val availW = (rect.width() - padL - padR).roundToInt().coerceAtLeast(16)
+        val availH = (rect.height() - padT - padB).coerceAtLeast(8f)
+
+        // Exact typographic pt -> slide canvas px scale
+        var effectivePtScale = slideWidth / slideWidthPt
+        var (measured, totalHeight) = buildParagraphLayouts(richText, availW, effectivePtScale)
+
+        // Automatic shrink-to-fit if text overflows its bounding shape (prevents overlapping/clipping!)
+        var shrinkAttempts = 0
+        while (totalHeight > availH * 1.03f && shrinkAttempts < 3) {
+            val ratio = (availH / totalHeight).coerceIn(0.60f, 0.92f)
+            effectivePtScale *= ratio
+            val next = buildParagraphLayouts(richText, availW, effectivePtScale)
+            measured = next.first
+            totalHeight = next.second
+            shrinkAttempts++
         }
 
         val startY = when (richText.verticalAlign) {
@@ -421,12 +652,18 @@ object SlideCanvasRenderer {
         val save = canvas.save()
         canvas.clipRect(rect)
         var y = startY
-        for ((sl, indentPx) in layouts) {
-            canvas.save()
-            canvas.translate(rect.left + padL + indentPx, y)
-            sl.draw(canvas)
-            canvas.restore()
-            y += sl.height + (4f * ptScale)
+        for (mp in measured) {
+            y += mp.spaceBeforePx
+            val sl = mp.layout
+            if (sl != null) {
+                canvas.save()
+                canvas.translate(rect.left + padL + mp.indentPx, y)
+                sl.draw(canvas)
+                canvas.restore()
+                y += sl.height + mp.spaceAfterPx
+            } else {
+                y += mp.emptyHeightPx
+            }
         }
         canvas.restoreToCount(save)
     }

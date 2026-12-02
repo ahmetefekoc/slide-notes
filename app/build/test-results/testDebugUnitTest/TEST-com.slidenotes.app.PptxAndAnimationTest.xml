@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.slidenotes.app.PptxAndAnimationTest" tests="2" skipped="0" failures="0" errors="0" timestamp="2026-12-02T22:09:32" hostname="efe" time="0.063">
+  <properties/>
+  <testcase name="demoPresentationHasValidSlidesAndAnimations" classname="com.slidenotes.app.PptxAndAnimationTest" time="0.017"/>
+  <testcase name="parsesPptxShapesTextAndAnimations" classname="com.slidenotes.app.PptxAndAnimationTest" time="0.046"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

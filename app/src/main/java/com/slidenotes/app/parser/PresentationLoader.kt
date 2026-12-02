@@ -1,12 +1,15 @@
 package com.slidenotes.app.parser
 
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import com.slidenotes.app.model.*
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
 
 /**
- * Unified presentation loader supporting .pptx (OOXML ZIP) and .ppt (OLE2 binary),
+ * Unified document loader supporting .pptx (OOXML ZIP), .ppt (OLE2 binary), and .pdf (native Android PdfRenderer),
  * plus a built-in interactive demo deck with animations for quick testing.
  */
 object PresentationLoader {
@@ -14,13 +17,15 @@ object PresentationLoader {
     fun load(
         inputStream: InputStream,
         fileName: String,
-        sourceUri: String
+        sourceUri: String,
+        pdfCacheDir: File? = null
     ): Presentation {
         val bytes = inputStream.readBytes()
         val docId = sha256Short(bytes)
-        val cleanTitle = fileName.substringBeforeLast('.').ifBlank { "Sunum" }
+        val cleanTitle = fileName.substringBeforeLast('.').ifBlank { "Belge" }
 
         return when {
+            isPdf(bytes) -> loadPdf(bytes, docId, cleanTitle, sourceUri, pdfCacheDir)
             isZip(bytes) -> PptxParser.parse(
                 inputStream = ByteArrayInputStream(bytes),
                 documentId = docId,
@@ -34,9 +39,75 @@ object PresentationLoader {
                 sourceUri = sourceUri
             )
             else -> throw IllegalArgumentException(
-                "Desteklenmeyen dosya formatı. Lütfen .pptx veya .ppt dosyası seçin."
+                "Desteklenmeyen dosya formatı. Lütfen .pptx, .ppt veya .pdf dosyası seçin."
             )
         }
+    }
+
+    private fun loadPdf(
+        bytes: ByteArray,
+        docId: String,
+        title: String,
+        sourceUri: String,
+        pdfCacheDir: File?
+    ): Presentation {
+        val dir = pdfCacheDir ?: throw IllegalStateException("PDF önbellek klasörü bulunamadı.")
+        dir.mkdirs()
+        val cachedFile = File(dir, "$docId.pdf")
+        if (!cachedFile.exists() || cachedFile.length() != bytes.size.toLong()) {
+            cachedFile.writeBytes(bytes)
+        }
+
+        var firstWidth = 595f
+        var firstHeight = 842f
+        val pageCount: Int
+        ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                pageCount = renderer.pageCount
+                if (pageCount > 0) {
+                    renderer.openPage(0).use { p ->
+                        firstWidth = p.width.toFloat().coerceAtLeast(100f)
+                        firstHeight = p.height.toFloat().coerceAtLeast(100f)
+                    }
+                }
+            }
+        }
+
+        val slides = (0 until pageCount).map { idx ->
+            Slide(
+                index = idx,
+                title = "Sayfa ${idx + 1}",
+                background = SlideBackground.Image("pdf://page/$idx")
+            )
+        }
+
+        return Presentation(
+            id = docId,
+            title = title,
+            sourceUri = sourceUri,
+            format = PresentationFormat.PDF,
+            slideWidthPx = firstWidth,
+            slideHeightPx = firstHeight,
+            slideWidthPt = firstWidth,
+            slides = slides,
+            pdfCachePath = cachedFile.absolutePath
+        )
+    }
+
+    private fun isPdf(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        // Allow optional leading whitespace/BOM before %PDF
+        val limit = minOf(bytes.size - 4, 64)
+        for (i in 0..limit) {
+            if (bytes[i] == 0x25.toByte() &&
+                bytes[i + 1] == 0x50.toByte() &&
+                bytes[i + 2] == 0x44.toByte() &&
+                bytes[i + 3] == 0x46.toByte()
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isZip(bytes: ByteArray): Boolean {
@@ -50,6 +121,39 @@ object PresentationLoader {
     private fun sha256Short(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Creates a standalone blank notebook (with N pages, Portrait/Landscape orientation, & per-page templates).
+     */
+    fun createBlankNotebook(
+        documentId: String,
+        title: String,
+        pageCount: Int = 1,
+        defaultTemplate: PageTemplate = PageTemplate.BLANK,
+        pageTemplates: Map<Int, PageTemplate> = emptyMap(),
+        orientation: PageOrientation = PageOrientation.PORTRAIT
+    ): Presentation {
+        val count = pageCount.coerceAtLeast(1)
+        val slides = (0 until count).map { idx ->
+            Slide(
+                index = idx,
+                title = "Sayfa ${idx + 1}",
+                background = SlideBackground.Solid(ColorUtil.WHITE),
+                pageTemplate = pageTemplates[idx] ?: defaultTemplate
+            )
+        }
+        val isLandscape = orientation == PageOrientation.LANDSCAPE
+        return Presentation(
+            id = documentId,
+            title = title,
+            sourceUri = "blank://$documentId",
+            format = PresentationFormat.NOTE,
+            slideWidthPx = if (isLandscape) 1280f else 960f,
+            slideHeightPx = if (isLandscape) 720f else 1280f,
+            slideWidthPt = if (isLandscape) 960f else 720f,
+            slides = slides
+        )
     }
 
     /**

@@ -42,6 +42,16 @@
                 <data android:mimeType="application/vnd.ms-powerpoint" />
             </intent-filter>
 
+            <!-- Open .pdf files directly -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+
             <!-- Fallback by file extension -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -53,6 +63,8 @@
                 <data android:pathPattern=".*\\.PPTX" />
                 <data android:pathPattern=".*\\.ppt" />
                 <data android:pathPattern=".*\\.PPT" />
+                <data android:pathPattern=".*\\.pdf" />
+                <data android:pathPattern=".*\\.PDF" />
             </intent-filter>
         </activity>
     </application>

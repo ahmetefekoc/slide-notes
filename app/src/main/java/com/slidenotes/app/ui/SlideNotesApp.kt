@@ -2,6 +2,8 @@ package com.slidenotes.app.ui
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -9,13 +11,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,44 +34,113 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 import com.slidenotes.app.model.*
 import com.slidenotes.app.parser.PresentationLoader
 import com.slidenotes.app.renderer.SlideBitmapCache
+import com.slidenotes.app.renderer.SlideCanvasRenderer
 import com.slidenotes.app.storage.AnnotationStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+// Dynamic Samsung Notes One UI Light / Dark Palette
+internal data class SlideUiPalette(
+    val appBg: Color,
+    val stageBg: Color,
+    val cardBg: Color,
+    val hairline: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val accentBlue: Color,
+    val accentBlueSoft: Color
+)
+
+internal val LightUiPalette = SlideUiPalette(
+    appBg = Color(0xFFF5F6F8),
+    stageBg = Color(0xFFEAECEF),
+    cardBg = Color(0xFFFFFFFF),
+    hairline = Color(0xFFE5E7EB),
+    textPrimary = Color(0xFF111827),
+    textSecondary = Color(0xFF6B7280),
+    accentBlue = Color(0xFF2563EB),
+    accentBlueSoft = Color(0xFFEFF6FF)
+)
+
+internal val DarkUiPalette = SlideUiPalette(
+    appBg = Color(0xFF0E0E11),
+    stageBg = Color(0xFF16161A),
+    cardBg = Color(0xFF1C1C21),
+    hairline = Color(0xFF2D2D35),
+    textPrimary = Color(0xFFF3F4F6),
+    textSecondary = Color(0xFF9CA3AF),
+    accentBlue = Color(0xFF60A5FA),
+    accentBlueSoft = Color(0xFF1E293B)
+)
+
+internal val LocalUiPalette = staticCompositionLocalOf { LightUiPalette }
+
+private val AppBg: Color @Composable get() = LocalUiPalette.current.appBg
+private val StageBg: Color @Composable get() = LocalUiPalette.current.stageBg
+private val CardBg: Color @Composable get() = LocalUiPalette.current.cardBg
+private val Hairline: Color @Composable get() = LocalUiPalette.current.hairline
+private val TextPrimary: Color @Composable get() = LocalUiPalette.current.textPrimary
+private val TextSecondary: Color @Composable get() = LocalUiPalette.current.textSecondary
+private val AccentBlue: Color @Composable get() = LocalUiPalette.current.accentBlue
+private val AccentBlueSoft: Color @Composable get() = LocalUiPalette.current.accentBlueSoft
 
 private val PEN_COLORS = listOf(
-    0xFF0F172A.toInt(), // Black/Slate
-    0xFF1D4ED8.toInt(), // Blue
-    0xFFDC2626.toInt(), // Red
-    0xFF15803D.toInt(), // Green
-    0xFF7C3AED.toInt(), // Purple
-    0xFFEA580C.toInt(), // Orange
-    0xFFFFFFFF.toInt()  // White (for dark slides)
+    0xFF111827.toInt(),
+    0xFF2563EB.toInt(),
+    0xFFDC2626.toInt(),
+    0xFF16A34A.toInt(),
+    0xFF7C3AED.toInt(),
+    0xFFEA580C.toInt(),
+    0xFFFFFFFF.toInt()
 )
 
 private val HIGHLIGHTER_COLORS = listOf(
-    0xFFFDE047.toInt(), // Yellow
-    0xFF86EFAC.toInt(), // Green
-    0xFF93C5FD.toInt(), // Blue
-    0xFFF9A8D4.toInt(), // Pink
-    0xFFFDBA74.toInt()  // Orange
+    0xFFFFEB3B.toInt(),
+    0xFF4ADE80.toInt(),
+    0xFF60A5FA.toInt(),
+    0xFFF472B6.toInt(),
+    0xFFFB923C.toInt()
+)
+
+private val TAPE_COLORS = listOf(
+    0xFF3B82F6.toInt(), // Study Blue
+    0xFFEC4899.toInt(), // Study Pink
+    0xFF10B981.toInt(), // Study Green
+    0xFFF59E0B.toInt(), // Study Amber
+    0xFF8B5CF6.toInt(), // Study Purple
+    0xFF334155.toInt()  // Slate Dark
 )
 
 @Composable
@@ -70,12 +149,70 @@ fun SlideNotesApp(incomingUri: Uri?) {
     val scope = rememberCoroutineScope()
     val store = remember { AnnotationStore(context) }
 
-    var presentation by remember { mutableStateOf<Presentation?>(null) }
+    // Multi-document Tabs state! activeTabIndex == -1 means Home Library screen
+    val openTabs = remember { mutableStateListOf<Presentation>() }
+    var activeTabIndex by remember { mutableIntStateOf(-1) }
+
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var recentDocs by remember { mutableStateOf(store.loadRecentDocuments()) }
+    var folders by remember { mutableStateOf(store.loadFolders()) }
+    var selectedFolderId by remember { mutableStateOf<String?>(null) }
+    var isGridView by remember { mutableStateOf(store.isGridView()) }
 
-    fun openFromUri(uri: Uri) {
+    fun refreshLibrary() {
+        recentDocs = store.loadRecentDocuments()
+        folders = store.loadFolders()
+    }
+
+    fun generateAndSaveCoverThumb(pres: Presentation) {
+        val firstSlide = pres.slides.firstOrNull() ?: return
+        val firstImages = store.loadAnnotations(pres.id)?.imagesBySlide?.get(0).orEmpty()
+        scope.launch(Dispatchers.Default) {
+            val cache = SlideBitmapCache(pres.media, pres.pdfCachePath)
+            try {
+                val thumb = SlideCanvasRenderer.renderThumbnail(
+                    slide = firstSlide,
+                    aspectRatio = pres.aspectRatio,
+                    slideWidthPt = pres.slideWidthPt,
+                    bitmapCache = cache,
+                    thumbWidthPx = 320,
+                    userImages = firstImages
+                )
+                store.saveDocumentThumbnail(pres.id, thumb)
+                thumb.recycle()
+                withContext(Dispatchers.Main) { refreshLibrary() }
+            } catch (_: Exception) {
+            } finally {
+                cache.clear()
+            }
+        }
+    }
+
+    fun openPresentationInTab(pres: Presentation) {
+        val existingIdx = openTabs.indexOfFirst { it.id == pres.id }
+        if (existingIdx >= 0) {
+            activeTabIndex = existingIdx
+        } else {
+            openTabs.add(pres)
+            activeTabIndex = openTabs.lastIndex
+        }
+        generateAndSaveCoverThumb(pres)
+    }
+
+    fun closeTab(index: Int) {
+        if (index !in openTabs.indices) return
+        openTabs.removeAt(index)
+        activeTabIndex = when {
+            openTabs.isEmpty() -> -1
+            activeTabIndex == index -> (index - 1).coerceAtLeast(0)
+            activeTabIndex > index -> activeTabIndex - 1
+            else -> activeTabIndex
+        }
+        refreshLibrary()
+    }
+
+    fun openFromUri(uri: Uri, targetFolderId: String? = selectedFolderId) {
         scope.launch {
             isLoading = true
             errorMessage = null
@@ -90,7 +227,12 @@ fun SlideNotesApp(incomingUri: Uri?) {
                 val fileName = resolveDisplayName(context, uri)
                 val loaded = withContext(Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { stream ->
-                        PresentationLoader.load(stream, fileName, uri.toString())
+                        PresentationLoader.load(
+                            inputStream = stream,
+                            fileName = fileName,
+                            sourceUri = uri.toString(),
+                            pdfCacheDir = store.pdfCacheDir
+                        )
                     } ?: throw IllegalStateException("Dosya açılamadı.")
                 }
                 store.recordRecentDocument(
@@ -101,20 +243,20 @@ fun SlideNotesApp(incomingUri: Uri?) {
                         format = loaded.format.name,
                         slideCount = loaded.slides.size,
                         lastOpenedEpochMs = System.currentTimeMillis(),
-                        hasAnnotations = store.hasAnnotations(loaded.id)
+                        hasAnnotations = store.hasAnnotations(loaded.id),
+                        folderId = targetFolderId
                     )
                 )
-                recentDocs = store.loadRecentDocuments()
-                presentation = loaded
+                refreshLibrary()
+                openPresentationInTab(loaded)
             } catch (e: Exception) {
-                errorMessage = e.message ?: "Sunum açılırken bir hata oluştu."
+                errorMessage = e.message ?: "Belge açılırken bir hata oluştu."
             } finally {
                 isLoading = false
             }
         }
     }
 
-    // Open file if launched via ACTION_VIEW intent
     LaunchedEffect(incomingUri) {
         if (incomingUri != null) {
             openFromUri(incomingUri)
@@ -125,367 +267,686 @@ fun SlideNotesApp(incomingUri: Uri?) {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            openFromUri(uri)
+            openFromUri(uri, selectedFolderId)
         }
     }
 
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = Color(0xFF38BDF8),
-            secondary = Color(0xFFF97316),
-            background = Color(0xFF0B1120),
-            surface = Color(0xFF111827),
-            surfaceVariant = Color(0xFF1E293B)
+    val systemDark = isSystemInDarkTheme()
+    var isDarkMode by remember { mutableStateOf(store.isDarkMode(defaultValue = systemDark)) }
+    val palette = if (isDarkMode) DarkUiPalette else LightUiPalette
+
+    val colorScheme = if (isDarkMode) {
+        darkColorScheme(
+            primary = palette.accentBlue,
+            onPrimary = Color(0xFF0B1120),
+            secondary = Color(0xFF94A3B8),
+            background = palette.appBg,
+            surface = palette.cardBg,
+            onBackground = palette.textPrimary,
+            onSurface = palette.textPrimary,
+            surfaceVariant = Color(0xFF26262D),
+            onSurfaceVariant = palette.textSecondary,
+            outline = palette.hairline
         )
-    ) {
-        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            val activePres = presentation
-            if (activePres == null) {
-                HomeScreen(
-                    recentDocs = recentDocs,
-                    isLoading = isLoading,
-                    errorMessage = errorMessage,
-                    onPickFile = {
-                        filePicker.launch(
-                            arrayOf(
-                                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                                "application/vnd.ms-powerpoint",
-                                "*/*"
-                            )
-                        )
-                    },
-                    onOpenDemo = {
-                        val demo = PresentationLoader.createDemoPresentation()
-                        presentation = demo
-                    },
-                    onOpenRecent = { doc ->
-                        if (doc.uriString == "demo://builtin") {
-                            presentation = PresentationLoader.createDemoPresentation()
-                        } else {
-                            openFromUri(Uri.parse(doc.uriString))
-                        }
-                    },
-                    onRemoveRecent = { doc ->
-                        store.removeRecentDocument(doc.documentId)
-                        recentDocs = store.loadRecentDocuments()
-                    }
-                )
-            } else {
-                PresentationEditorScreen(
-                    presentation = activePres,
-                    store = store,
-                    onBack = {
-                        recentDocs = store.loadRecentDocuments()
-                        presentation = null
-                    }
-                )
-            }
-        }
+    } else {
+        lightColorScheme(
+            primary = palette.accentBlue,
+            onPrimary = Color.White,
+            secondary = Color(0xFF475569),
+            background = palette.appBg,
+            surface = palette.cardBg,
+            onBackground = palette.textPrimary,
+            onSurface = palette.textPrimary,
+            surfaceVariant = Color(0xFFF1F5F9),
+            onSurfaceVariant = palette.textSecondary,
+            outline = palette.hairline
+        )
     }
-}
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun HomeScreen(
-    recentDocs: List<RecentDocument>,
-    isLoading: Boolean,
-    errorMessage: String?,
-    onPickFile: () -> Unit,
-    onOpenDemo: () -> Unit,
-    onOpenRecent: (RecentDocument) -> Unit,
-    onRemoveRecent: (RecentDocument) -> Unit
-) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Draw,
-                            contentDescription = null,
-                            tint = Color(0xFF38BDF8),
-                            modifier = Modifier.size(28.dp)
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text("SlideNotes", fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                            Text(
-                                "PPT / PPTX Animasyon & S Pen Not Defteri",
-                                fontSize = 12.sp,
-                                color = Color(0xFF94A3B8)
+    CompositionLocalProvider(LocalUiPalette provides palette) {
+        MaterialTheme(colorScheme = colorScheme) {
+            Surface(modifier = Modifier.fillMaxSize(), color = AppBg) {
+                val activePres = openTabs.getOrNull(activeTabIndex)
+                if (activePres == null) {
+                    HomeLibraryScreen(
+                        isDarkMode = isDarkMode,
+                        onToggleDarkMode = {
+                            isDarkMode = !isDarkMode
+                            store.setDarkMode(isDarkMode)
+                        },
+                        isGridView = isGridView,
+                        onToggleGridView = {
+                            isGridView = !isGridView
+                            store.setGridView(isGridView)
+                        },
+                        openTabCount = openTabs.size,
+                        onReturnToTabs = {
+                            if (openTabs.isNotEmpty()) activeTabIndex = 0
+                        },
+                        folders = folders,
+                        selectedFolderId = selectedFolderId,
+                        recentDocs = recentDocs,
+                        isLoading = isLoading,
+                        errorMessage = errorMessage,
+                        onSelectFolder = { selectedFolderId = it },
+                        onCreateFolder = { name, color, parentId ->
+                            store.createFolder(name, color, parentId)
+                            refreshLibrary()
+                        },
+                        onRenameFolder = { id, newName ->
+                            store.renameFolder(id, newName)
+                            refreshLibrary()
+                        },
+                        onChangeFolderColor = { id, colorArgb ->
+                            store.updateFolderColor(id, colorArgb)
+                            refreshLibrary()
+                        },
+                        onMoveFolder = { folderId, newParentId ->
+                            store.moveFolder(folderId, newParentId)
+                            refreshLibrary()
+                        },
+                        onDeleteFolder = { id ->
+                            if (selectedFolderId == id) {
+                                selectedFolderId = folders.firstOrNull { it.id == id }?.parentFolderId
+                            }
+                            store.deleteFolder(id)
+                            refreshLibrary()
+                        },
+                        onMoveDocument = { docId, folderId ->
+                            store.moveDocumentToFolder(docId, folderId)
+                            refreshLibrary()
+                        },
+                        onPickFile = {
+                            filePicker.launch(
+                                arrayOf(
+                                    "application/pdf",
+                                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                    "application/vnd.ms-powerpoint",
+                                    "*/*"
+                                )
                             )
-                        }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF111827))
-            )
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(20.dp)
-        ) {
-            // Hero Action Card
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(20.dp)) {
-                    Text(
-                        "Sunumları PDF'e Çevirmeden Açın",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "PPTX ve PPT dosyalarındaki animasyonları adım adım oynatın, S Pen veya kalemle üzerine not alın, fosforlu kalemle işaretleyin.",
-                        fontSize = 13.sp,
-                        color = Color(0xFFCBD5E1)
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Button(
-                            onClick = onPickFile,
-                            enabled = !isLoading,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("PPT / PPTX Aç", fontWeight = FontWeight.SemiBold)
-                        }
-                        OutlinedButton(
-                            onClick = onOpenDemo,
-                            enabled = !isLoading,
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Default.PlayCircleOutline, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Örnek Sunum")
-                        }
-                    }
-                }
-            }
-
-            if (isLoading) {
-                Spacer(Modifier.height(16.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text("Sunum ayrıştırılıyor...", color = Color(0xFFCBD5E1))
-                }
-            }
-
-            if (errorMessage != null) {
-                Spacer(Modifier.height(12.dp))
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A)),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = errorMessage,
-                        color = Color(0xFFFCA5A5),
-                        fontSize = 13.sp,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(22.dp))
-            Text(
-                "Son Açılan Sunumlar",
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 15.sp,
-                color = Color(0xFFE2E8F0)
-            )
-            Spacer(Modifier.height(10.dp))
-
-            if (recentDocs.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        "Henüz sunum açılmadı.\nYukarıdan bir .pptx veya .ppt dosyası seçin.",
-                        color = Color(0xFF64748B),
-                        fontSize = 14.sp
-                    )
-                }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(recentDocs, key = { it.documentId }) { doc ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onOpenRecent(doc) }
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(14.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(
-                                            if (doc.format == "PPTX") Color(0xFFEA580C) else Color(0xFFD97706)
-                                        ),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        doc.format,
-                                        color = Color.White,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 11.sp
-                                    )
+                        },
+                        onCreateBlankNote = { noteTitle, template, orientation ->
+                            val docId = "note_${UUID.randomUUID().toString().take(10)}"
+                            val notebook = PresentationLoader.createBlankNotebook(
+                                documentId = docId,
+                                title = noteTitle,
+                                pageCount = 1,
+                                defaultTemplate = template,
+                                pageTemplates = mapOf(0 to template),
+                                orientation = orientation
+                            )
+                            store.saveAnnotations(
+                                documentId = docId,
+                                title = noteTitle,
+                                lastSlideIndex = 0,
+                                slides = emptyMap(),
+                                totalNotePages = 1,
+                                notePageTemplates = mapOf(0 to template),
+                                noteOrientation = orientation
+                            )
+                            store.recordRecentDocument(
+                                RecentDocument(
+                                    documentId = docId,
+                                    title = noteTitle,
+                                    uriString = notebook.sourceUri,
+                                    format = PresentationFormat.NOTE.name,
+                                    slideCount = 1,
+                                    lastOpenedEpochMs = System.currentTimeMillis(),
+                                    hasAnnotations = false,
+                                    folderId = selectedFolderId
+                                )
+                            )
+                            refreshLibrary()
+                            openPresentationInTab(notebook)
+                        },
+                        onOpenDemo = {
+                            openPresentationInTab(PresentationLoader.createDemoPresentation())
+                        },
+                        onOpenRecent = { doc ->
+                            when {
+                                doc.uriString == "demo://builtin" -> {
+                                    openPresentationInTab(PresentationLoader.createDemoPresentation())
                                 }
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        doc.title,
-                                        color = Color.White,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            "${doc.slideCount} slayt",
-                                            color = Color(0xFF94A3B8),
-                                            fontSize = 12.sp
+                                doc.uriString.startsWith("blank://") -> {
+                                    val saved = store.loadAnnotations(doc.documentId)
+                                    val savedPages = saved?.totalNotePages ?: doc.slideCount
+                                    val templates = saved?.notePageTemplates.orEmpty()
+                                    val orient = saved?.noteOrientation ?: PageOrientation.PORTRAIT
+                                    openPresentationInTab(
+                                        PresentationLoader.createBlankNotebook(
+                                            documentId = doc.documentId,
+                                            title = doc.title,
+                                            pageCount = savedPages.coerceAtLeast(1),
+                                            pageTemplates = templates,
+                                            orientation = orient
                                         )
-                                        if (doc.hasAnnotations) {
-                                            Spacer(Modifier.width(8.dp))
-                                            Text(
-                                                "• Notlu",
-                                                color = Color(0xFF38BDF8),
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        }
-                                    }
-                                }
-                                IconButton(onClick = { onRemoveRecent(doc) }) {
-                                    Icon(
-                                        Icons.Default.DeleteOutline,
-                                        contentDescription = "Listeden kaldır",
-                                        tint = Color(0xFF64748B)
                                     )
+                                }
+                                else -> {
+                                    openFromUri(Uri.parse(doc.uriString), doc.folderId)
                                 }
                             }
+                        },
+                        onMoveToTrash = { doc ->
+                            val openIdx = openTabs.indexOfFirst { it.id == doc.documentId }
+                            if (openIdx >= 0) closeTab(openIdx)
+                            store.moveDocumentToTrash(doc.documentId)
+                            refreshLibrary()
+                        },
+                        onRestoreFromTrash = { doc ->
+                            store.restoreDocumentFromTrash(doc.documentId)
+                            refreshLibrary()
+                        },
+                        onPermanentDelete = { doc ->
+                            store.permanentlyDeleteDocument(doc.documentId)
+                            refreshLibrary()
+                        },
+                        onEmptyTrash = {
+                            store.emptyTrash()
+                            refreshLibrary()
                         }
+                    )
+                } else {
+                    key(activePres.id) {
+                        PresentationEditorScreen(
+                            presentation = activePres,
+                            openTabs = openTabs,
+                            activeTabIndex = activeTabIndex,
+                            onSelectTab = { idx -> activeTabIndex = idx },
+                            onCloseTab = { idx -> closeTab(idx) },
+                            onOpenHomeLibrary = {
+                                refreshLibrary()
+                                activeTabIndex = -1
+                            },
+                            store = store,
+                            isDarkMode = isDarkMode,
+                            onToggleDarkMode = {
+                                isDarkMode = !isDarkMode
+                                store.setDarkMode(isDarkMode)
+                            }
+                        )
                     }
                 }
             }
         }
     }
 }
+
+private data class EditorSnapshot(
+    val slides: List<Slide>,
+    val originIndices: List<Int>,
+    val strokesBySlide: Map<Int, List<InkStroke>>,
+    val imagesBySlide: Map<Int, List<UserImageOverlay>>,
+    val insertedBlankPages: List<InsertedBlankPage>,
+    val deletedOriginalSlideIndices: List<Int>,
+    val notePageTemplates: Map<Int, PageTemplate>,
+    val currentSlideIndex: Int
+)
 
 @Composable
 private fun PresentationEditorScreen(
     presentation: Presentation,
+    openTabs: List<Presentation>,
+    activeTabIndex: Int,
+    onSelectTab: (Int) -> Unit,
+    onCloseTab: (Int) -> Unit,
+    onOpenHomeLibrary: () -> Unit,
     store: AnnotationStore,
-    onBack: () -> Unit
+    isDarkMode: Boolean,
+    onToggleDarkMode: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val bitmapCache = remember(presentation.id) { SlideBitmapCache(presentation.media) }
+    val bitmapCache = remember(presentation.id) {
+        SlideBitmapCache(presentation.media, presentation.pdfCachePath)
+    }
     DisposableEffect(presentation.id) {
         onDispose { bitmapCache.clear() }
     }
 
-    // Load saved annotations for this presentation
     val savedData = remember(presentation.id) { store.loadAnnotations(presentation.id) }
-    var currentSlideIndex by remember(presentation.id) {
-        mutableIntStateOf((savedData?.lastSlideIndex ?: 0).coerceIn(0, (presentation.slides.size - 1).coerceAtLeast(0)))
+
+    // Restore inserted blank pages (with their templates!)
+    val insertedBlankPages = remember(presentation.id) {
+        mutableStateListOf<InsertedBlankPage>().apply {
+            val savedPages = savedData?.insertedBlankPages.orEmpty()
+            if (savedPages.isNotEmpty()) {
+                addAll(savedPages)
+            } else {
+                savedData?.insertedBlankSlidePositions?.forEach { pos ->
+                    add(InsertedBlankPage(pos, PageTemplate.BLANK))
+                }
+            }
+        }
     }
 
-    // Strokes per slide + Undo/Redo stacks per slide
+    val notePageTemplates = remember(presentation.id) {
+        mutableStateMapOf<Int, PageTemplate>().apply {
+            savedData?.notePageTemplates?.forEach { (idx, tmpl) -> put(idx, tmpl) }
+        }
+    }
+
+    val deletedOriginalSlideIndices = remember(presentation.id) {
+        mutableStateListOf<Int>().apply {
+            savedData?.deletedOriginalSlideIndices?.let { addAll(it) }
+        }
+    }
+
+    // Track whether each active slide is an original slide (originalIdx >= 0) or an inserted blank page (-1)
+    val slideOriginIndices = remember(presentation.id) {
+        mutableStateListOf<Int>()
+    }
+
+    val activeSlides = remember(presentation.id) {
+        mutableStateListOf<Slide>().apply {
+            slideOriginIndices.clear()
+            val deletedSet = deletedOriginalSlideIndices.toSet()
+            val basePairs = presentation.slides
+                .mapIndexedNotNull { origIdx, sl ->
+                    if (presentation.format != PresentationFormat.NOTE && origIdx in deletedSet) null
+                    else origIdx to sl
+                }
+                .toMutableList()
+
+            if (presentation.format != PresentationFormat.NOTE) {
+                for (bp in insertedBlankPages.sortedBy { it.position }) {
+                    val safePos = bp.position.coerceIn(0, basePairs.size)
+                    basePairs.add(
+                        safePos,
+                        -1 to Slide(
+                            index = safePos,
+                            title = bp.template.displayName,
+                            background = SlideBackground.Solid(ColorUtil.WHITE),
+                            pageTemplate = bp.template
+                        )
+                    )
+                }
+            } else {
+                for (i in basePairs.indices) {
+                    val tmpl = notePageTemplates[i] ?: basePairs[i].second.pageTemplate
+                    basePairs[i] = i to basePairs[i].second.copy(pageTemplate = tmpl)
+                }
+            }
+            if (basePairs.isEmpty()) {
+                basePairs.add(
+                    -1 to Slide(
+                        index = 0,
+                        title = "Boş Sayfa",
+                        background = SlideBackground.Solid(ColorUtil.WHITE)
+                    )
+                )
+            }
+            basePairs.forEachIndexed { idx, (origIdx, sl) ->
+                slideOriginIndices.add(origIdx)
+                add(sl.copy(index = idx))
+            }
+        }
+    }
+
+    var currentSlideIndex by remember(presentation.id) {
+        mutableIntStateOf((savedData?.lastSlideIndex ?: 0).coerceIn(0, (activeSlides.size - 1).coerceAtLeast(0)))
+    }
+
     val strokesBySlide = remember(presentation.id) {
         mutableStateMapOf<Int, List<InkStroke>>().apply {
             savedData?.slides?.forEach { (idx, list) -> put(idx, list) }
         }
     }
-    val undoStack = remember(presentation.id) { mutableStateMapOf<Int, List<List<InkStroke>>>() }
-    val redoStack = remember(presentation.id) { mutableStateMapOf<Int, List<List<InkStroke>>>() }
+    val imagesBySlide = remember(presentation.id) {
+        mutableStateMapOf<Int, List<UserImageOverlay>>().apply {
+            savedData?.imagesBySlide?.forEach { (idx, list) -> put(idx, list) }
+        }
+    }
+    var selectedImageId by remember(currentSlideIndex) { mutableStateOf<String?>(null) }
 
-    // Animation state
+    val undoHistory = remember(presentation.id) { mutableStateListOf<EditorSnapshot>() }
+    val redoHistory = remember(presentation.id) { mutableStateListOf<EditorSnapshot>() }
+    var slideIndexPendingDelete by remember { mutableStateOf<Int?>(null) }
+
+    val thumbnailCache = remember(presentation.id) { mutableStateMapOf<Int, Bitmap>() }
+    DisposableEffect(presentation.id) {
+        onDispose {
+            thumbnailCache.values.forEach { if (!it.isRecycled) it.recycle() }
+            thumbnailCache.clear()
+        }
+    }
+
     var animationModeEnabled by remember { mutableStateOf(true) }
     var completedSteps by remember(currentSlideIndex) { mutableIntStateOf(0) }
     var activeStepIndex by remember(currentSlideIndex) { mutableIntStateOf(-1) }
     val animProgress = remember { Animatable(1f) }
 
-    // Tool & S Pen state
     var currentTool by remember { mutableStateOf(DrawingTool.PEN) }
+    var eraserMode by remember { mutableStateOf(EraserMode.OBJECT) }
+    var pixelEraserRadiusRatio by remember { mutableFloatStateOf(0.024f) }
     var penColor by remember { mutableIntStateOf(PEN_COLORS[1]) }
     var highlighterColor by remember { mutableIntStateOf(HIGHLIGHTER_COLORS[0]) }
-    var penWidthRatio by remember { mutableFloatStateOf(0.0042f) }
-    var highlighterWidthRatio by remember { mutableFloatStateOf(0.024f) }
-    var stylusOnlyMode by remember { mutableStateOf(false) } // False by default so works with both finger & S Pen immediately; 1-tap toggle to S Pen Palm Rejection!
-    var showStyleSheet by remember { mutableStateOf(false) }
+    var tapeColor by remember { mutableIntStateOf(TAPE_COLORS[0]) }
+    var penWidthRatio by remember { mutableFloatStateOf(0.0040f) }
+    var highlighterWidthRatio by remember { mutableFloatStateOf(0.026f) }
+    var tapeWidthRatio by remember { mutableFloatStateOf(0.032f) }
+    var highlighterAlpha by remember { mutableFloatStateOf(0.45f) }
+    var highlighterAutoTextSize by remember { mutableStateOf(store.isHighlighterAutoTextSize()) }
+    var tapeAutoTextSize by remember { mutableStateOf(store.isTapeAutoTextSize()) }
+    var stylusOnlyMode by remember { mutableStateOf(true) }
+    var lassoRecolorTarget by remember { mutableStateOf<Pair<Int, Set<String>>?>(null) }
+
+    // Customizable Samsung Notes-style quick color (0..6) & thickness (0..3) toolbar shortcuts
+    var quickColorCount by remember { mutableIntStateOf(store.getQuickColorCount()) }
+    val quickColors = remember { mutableStateListOf<Int>().apply { addAll(store.getQuickColors()) } }
+    var quickWidthCount by remember { mutableIntStateOf(store.getQuickWidthCount()) }
+    val quickWidths = remember { mutableStateListOf<Float>().apply { addAll(store.getQuickWidths()) } }
+    var showToolbarSettings by remember { mutableStateOf(false) }
+    var editingQuickColorSlot by remember { mutableStateOf<Int?>(null) }
+    var scrollMode by remember(presentation.id) {
+        mutableStateOf(savedData?.pageScrollMode ?: PageScrollMode.PAGED)
+    }
+    val noteOrientation = remember(presentation.id) {
+        savedData?.noteOrientation ?: if (presentation.slideWidthPx > presentation.slideHeightPx) {
+            PageOrientation.LANDSCAPE
+        } else {
+            PageOrientation.PORTRAIT
+        }
+    }
+    val verticalListState = rememberLazyListState(initialFirstVisibleItemIndex = currentSlideIndex)
+    var openPopupTool by remember { mutableStateOf<DrawingTool?>(null) }
+    var showColorPicker by remember { mutableStateOf(false) }
+    var showAddPageDialog by remember { mutableStateOf(false) }
     var showSlideList by remember { mutableStateOf(false) }
     var currentZoom by remember { mutableFloatStateOf(1f) }
+    var verticalZoomScale by remember(presentation.id) { mutableFloatStateOf(1f) }
+    var verticalPanXPx by remember(presentation.id) { mutableFloatStateOf(0f) }
+    var isStylusHoveringStage by remember { mutableStateOf(false) }
+    var lastStylusStageMs by remember { mutableLongStateOf(0L) }
     var stageViewRef by remember { mutableStateOf<SlideStageView?>(null) }
 
-    val currentSlide = presentation.slides.getOrNull(currentSlideIndex) ?: return
+    val currentSlide = activeSlides.getOrNull(currentSlideIndex) ?: return
     val currentStrokes = strokesBySlide[currentSlideIndex].orEmpty()
+    val currentImages = imagesBySlide[currentSlideIndex].orEmpty()
     val totalAnimSteps = currentSlide.animationSteps.size
+    val isPdfOrNote = presentation.format == PresentationFormat.PDF || presentation.format == PresentationFormat.NOTE
 
     fun persistNow() {
+        val strokesSnapshot = strokesBySlide.toMap()
+        val imagesSnapshot = imagesBySlide.toMap()
+        val blanksSnapshot = insertedBlankPages.toList()
+        val deletedSnapshot = deletedOriginalSlideIndices.toList()
+        val templatesSnapshot = notePageTemplates.toMap()
+        val totalPages = activeSlides.size
+        val modeSnapshot = scrollMode
         scope.launch(Dispatchers.IO) {
             store.saveAnnotations(
                 documentId = presentation.id,
                 title = presentation.title,
                 lastSlideIndex = currentSlideIndex,
-                slides = strokesBySlide.toMap()
+                slides = strokesSnapshot,
+                imagesBySlide = imagesSnapshot,
+                insertedBlankPages = blanksSnapshot,
+                deletedOriginalSlideIndices = deletedSnapshot,
+                totalNotePages = totalPages,
+                notePageTemplates = templatesSnapshot,
+                noteOrientation = noteOrientation,
+                pageScrollMode = modeSnapshot
             )
         }
     }
 
+    fun refreshSlideThumbAndCover(slideIdx: Int) {
+        thumbnailCache.remove(slideIdx)
+        if (slideIdx == 0) {
+            val sl = activeSlides.firstOrNull() ?: return
+            val imgs = imagesBySlide[0].orEmpty()
+            scope.launch(Dispatchers.Default) {
+                try {
+                    val thumb = SlideCanvasRenderer.renderThumbnail(
+                        slide = sl,
+                        aspectRatio = presentation.aspectRatio,
+                        slideWidthPt = presentation.slideWidthPt,
+                        bitmapCache = bitmapCache,
+                        thumbWidthPx = 320,
+                        userImages = imgs
+                    )
+                    store.saveDocumentThumbnail(presentation.id, thumb)
+                    thumb.recycle()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun captureSnapshot(): EditorSnapshot = EditorSnapshot(
+        slides = activeSlides.toList(),
+        originIndices = slideOriginIndices.toList(),
+        strokesBySlide = strokesBySlide.mapValues { it.value.toList() },
+        imagesBySlide = imagesBySlide.mapValues { it.value.toList() },
+        insertedBlankPages = insertedBlankPages.toList(),
+        deletedOriginalSlideIndices = deletedOriginalSlideIndices.toList(),
+        notePageTemplates = notePageTemplates.toMap(),
+        currentSlideIndex = currentSlideIndex
+    )
+
+    fun pushUndoSnapshot() {
+        undoHistory.add(captureSnapshot())
+        if (undoHistory.size > 40) undoHistory.removeAt(0)
+        redoHistory.clear()
+    }
+
+    fun applySnapshot(snap: EditorSnapshot) {
+        activeSlides.clear()
+        activeSlides.addAll(snap.slides)
+        slideOriginIndices.clear()
+        slideOriginIndices.addAll(snap.originIndices)
+        strokesBySlide.clear()
+        strokesBySlide.putAll(snap.strokesBySlide)
+        imagesBySlide.clear()
+        imagesBySlide.putAll(snap.imagesBySlide)
+        insertedBlankPages.clear()
+        insertedBlankPages.addAll(snap.insertedBlankPages)
+        deletedOriginalSlideIndices.clear()
+        deletedOriginalSlideIndices.addAll(snap.deletedOriginalSlideIndices)
+        notePageTemplates.clear()
+        notePageTemplates.putAll(snap.notePageTemplates)
+        currentSlideIndex = snap.currentSlideIndex.coerceIn(0, (activeSlides.size - 1).coerceAtLeast(0))
+        selectedImageId = null
+        thumbnailCache.clear()
+        persistNow()
+        refreshSlideThumbAndCover(0)
+    }
+
+    fun deleteSlideAt(pos: Int) {
+        if (activeSlides.size <= 1 || pos !in activeSlides.indices) return
+        pushUndoSnapshot()
+        val origIdx = slideOriginIndices.getOrNull(pos) ?: -1
+
+        activeSlides.removeAt(pos)
+        if (pos in slideOriginIndices.indices) slideOriginIndices.removeAt(pos)
+        for (i in activeSlides.indices) {
+            activeSlides[i] = activeSlides[i].copy(index = i)
+        }
+
+        // Shift strokes & images down for indices > pos
+        val newStrokes = strokesBySlide.entries.mapNotNull { (k, v) ->
+            when {
+                k == pos -> null
+                k > pos -> (k - 1) to v
+                else -> k to v
+            }
+        }.toMap()
+        strokesBySlide.clear()
+        strokesBySlide.putAll(newStrokes)
+
+        val newImages = imagesBySlide.entries.mapNotNull { (k, v) ->
+            when {
+                k == pos -> null
+                k > pos -> (k - 1) to v
+                else -> k to v
+            }
+        }.toMap()
+        imagesBySlide.clear()
+        imagesBySlide.putAll(newImages)
+
+        if (presentation.format == PresentationFormat.NOTE) {
+            val newTmpls = notePageTemplates.entries.mapNotNull { (k, v) ->
+                when {
+                    k == pos -> null
+                    k > pos -> (k - 1) to v
+                    else -> k to v
+                }
+            }.toMap()
+            notePageTemplates.clear()
+            notePageTemplates.putAll(newTmpls)
+        } else {
+            if (origIdx >= 0) {
+                if (!deletedOriginalSlideIndices.contains(origIdx)) {
+                    deletedOriginalSlideIndices.add(origIdx)
+                }
+            }
+            val updatedBlanks = insertedBlankPages.mapNotNull { bp ->
+                when {
+                    bp.position == pos -> null
+                    bp.position > pos -> bp.copy(position = bp.position - 1)
+                    else -> bp
+                }
+            }
+            insertedBlankPages.clear()
+            insertedBlankPages.addAll(updatedBlanks)
+        }
+
+        thumbnailCache.keys.filter { it >= pos }.forEach { thumbnailCache.remove(it) }
+        selectedImageId = null
+        currentSlideIndex = currentSlideIndex.coerceIn(0, activeSlides.lastIndex)
+        stageViewRef?.resetZoom()
+        persistNow()
+        if (pos == 0) refreshSlideThumbAndCover(0)
+    }
+
+    fun insertBlankPageAfterCurrent(template: PageTemplate) {
+        pushUndoSnapshot()
+        val insertPos = (currentSlideIndex + 1).coerceIn(0, activeSlides.size)
+        val newSlide = Slide(
+            index = insertPos,
+            title = if (presentation.format == PresentationFormat.NOTE) "Sayfa ${insertPos + 1}" else template.displayName,
+            background = SlideBackground.Solid(ColorUtil.WHITE),
+            pageTemplate = template
+        )
+        activeSlides.add(insertPos, newSlide)
+        slideOriginIndices.add(insertPos, -1)
+        for (i in activeSlides.indices) {
+            activeSlides[i] = activeSlides[i].copy(index = i)
+        }
+
+        val shiftedStrokes = strokesBySlide.entries.associate { (k, v) -> (if (k >= insertPos) k + 1 else k) to v }
+        strokesBySlide.clear()
+        strokesBySlide.putAll(shiftedStrokes)
+
+        val shiftedImages = imagesBySlide.entries.associate { (k, v) -> (if (k >= insertPos) k + 1 else k) to v }
+        imagesBySlide.clear()
+        imagesBySlide.putAll(shiftedImages)
+
+        if (presentation.format == PresentationFormat.NOTE) {
+            val shiftedTmpls = notePageTemplates.entries.associate { (k, v) -> (if (k >= insertPos) k + 1 else k) to v }.toMutableMap()
+            shiftedTmpls[insertPos] = template
+            notePageTemplates.clear()
+            notePageTemplates.putAll(shiftedTmpls)
+        } else {
+            val shiftedBlanks = insertedBlankPages.map {
+                if (it.position >= insertPos) it.copy(position = it.position + 1) else it
+            } + InsertedBlankPage(insertPos, template)
+            insertedBlankPages.clear()
+            insertedBlankPages.addAll(shiftedBlanks.sortedBy { it.position })
+        }
+
+        thumbnailCache.keys.filter { it >= insertPos }.forEach { thumbnailCache.remove(it) }
+        currentSlideIndex = insertPos
+        stageViewRef?.resetZoom()
+        persistNow()
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val overlay = withContext(Dispatchers.IO) {
+                    try {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: return@withContext null
+                        val outFile = File(store.userImagesDir, "img_${UUID.randomUUID()}.bin")
+                        outFile.writeBytes(bytes)
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(outFile.absolutePath, opts)
+                        val imgW = opts.outWidth.coerceAtLeast(1).toFloat()
+                        val imgH = opts.outHeight.coerceAtLeast(1).toFloat()
+                        val imgAspect = imgW / imgH
+                        val normW = 0.42f
+                        val normH = (normW * presentation.aspectRatio / imgAspect).coerceIn(0.12f, 0.72f)
+                        UserImageOverlay(
+                            id = UUID.randomUUID().toString(),
+                            filePath = outFile.absolutePath,
+                            left = ((1f - normW) / 2f).coerceIn(0.04f, 0.55f),
+                            top = ((1f - normH) / 2f).coerceIn(0.04f, 0.55f),
+                            width = normW,
+                            height = normH
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                if (overlay != null) {
+                    pushUndoSnapshot()
+                    imagesBySlide[currentSlideIndex] = currentImages + overlay
+                    selectedImageId = overlay.id
+                    refreshSlideThumbAndCover(currentSlideIndex)
+                    persistNow()
+                }
+            }
+        }
+    }
+
     fun updateCurrentSlideStrokes(newStrokes: List<InkStroke>) {
-        val prev = strokesBySlide[currentSlideIndex].orEmpty()
-        undoStack[currentSlideIndex] = (undoStack[currentSlideIndex].orEmpty() + listOf(prev)).takeLast(40)
-        redoStack[currentSlideIndex] = emptyList()
+        pushUndoSnapshot()
         strokesBySlide[currentSlideIndex] = newStrokes
         persistNow()
     }
 
-    fun undo() {
-        val stack = undoStack[currentSlideIndex].orEmpty()
-        if (stack.isEmpty()) return
-        val cur = strokesBySlide[currentSlideIndex].orEmpty()
-        redoStack[currentSlideIndex] = redoStack[currentSlideIndex].orEmpty() + listOf(cur)
-        strokesBySlide[currentSlideIndex] = stack.last()
-        undoStack[currentSlideIndex] = stack.dropLast(1)
+    fun updateSlideImages(slideIdx: Int, updatedImgs: List<UserImageOverlay>) {
+        pushUndoSnapshot()
+        imagesBySlide[slideIdx] = updatedImgs
+        refreshSlideThumbAndCover(slideIdx)
         persistNow()
     }
 
-    fun redo() {
-        val stack = redoStack[currentSlideIndex].orEmpty()
-        if (stack.isEmpty()) return
-        val cur = strokesBySlide[currentSlideIndex].orEmpty()
-        undoStack[currentSlideIndex] = undoStack[currentSlideIndex].orEmpty() + listOf(cur)
-        strokesBySlide[currentSlideIndex] = stack.last()
-        redoStack[currentSlideIndex] = stack.dropLast(1)
+    fun toggleTapeOnSlide(slideIdx: Int, tapeId: String) {
+        val list = strokesBySlide[slideIdx].orEmpty()
+        val updated = list.map { st ->
+            if (st.id == tapeId && st.tool == DrawingTool.TAPE) st.copy(revealed = !st.revealed) else st
+        }
+        strokesBySlide[slideIdx] = updated
         persistNow()
+    }
+
+    fun setAllTapesRevealed(revealed: Boolean) {
+        val list = strokesBySlide[currentSlideIndex].orEmpty()
+        if (list.none { it.tool == DrawingTool.TAPE }) return
+        strokesBySlide[currentSlideIndex] = list.map { st ->
+            if (st.tool == DrawingTool.TAPE) st.copy(revealed = revealed) else st
+        }
+        persistNow()
+    }
+
+    fun undo() {
+        if (undoHistory.isEmpty()) return
+        redoHistory.add(captureSnapshot())
+        val prev = undoHistory.removeAt(undoHistory.lastIndex)
+        applySnapshot(prev)
+    }
+
+    fun redo() {
+        if (redoHistory.isEmpty()) return
+        undoHistory.add(captureSnapshot())
+        val next = redoHistory.removeAt(redoHistory.lastIndex)
+        applySnapshot(next)
     }
 
     fun playNextAnimationOrSlide() {
@@ -503,9 +964,13 @@ private fun PresentationEditorScreen(
                 )
                 activeStepIndex = -1
             }
-        } else if (currentSlideIndex < presentation.slides.lastIndex) {
+        } else if (currentSlideIndex < activeSlides.lastIndex) {
             currentSlideIndex++
-            stageViewRef?.resetZoom()
+            if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
+                scope.launch { verticalListState.animateScrollToItem(currentSlideIndex) }
+            } else {
+                stageViewRef?.resetZoom()
+            }
             persistNow()
         }
     }
@@ -516,452 +981,1518 @@ private fun PresentationEditorScreen(
             completedSteps = (completedSteps - 1).coerceAtLeast(0)
         } else if (currentSlideIndex > 0) {
             currentSlideIndex--
-            stageViewRef?.resetZoom()
+            if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
+                scope.launch { verticalListState.animateScrollToItem(currentSlideIndex) }
+            } else {
+                stageViewRef?.resetZoom()
+            }
             persistNow()
         }
     }
 
-    val activeColor = if (currentTool == DrawingTool.HIGHLIGHTER) highlighterColor else penColor
+    val activeColor = when (currentTool) {
+        DrawingTool.HIGHLIGHTER -> highlighterColor
+        DrawingTool.TAPE -> tapeColor
+        else -> penColor
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0B1120))
+            .background(StageBg)
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // ─── TOP SAMSUNG NOTES-STYLE TOOLBAR ─────────────────────────────
+        // ─── MULTI-DOCUMENT TAB STRIP ────────────────────────────────
         Surface(
-            color = Color(0xFF111827),
-            tonalElevation = 4.dp,
+            color = AppBg,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
-            ) {
-                IconButton(onClick = {
-                    persistNow()
-                    onBack()
-                }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Geri", tint = Color.White)
-                }
-
-                IconButton(onClick = { showSlideList = !showSlideList }) {
-                    Icon(Icons.Default.ViewList, contentDescription = "Slaytlar", tint = Color(0xFF94A3B8))
-                }
-
-                // Divider
-                Box(
-                    Modifier
-                        .height(24.dp)
-                        .width(1.dp)
-                        .background(Color(0xFF334155))
-                )
-                Spacer(Modifier.width(6.dp))
-
-                // Drawing tools
-                ToolButton(
-                    icon = Icons.Default.Edit,
-                    label = "Kalem",
-                    selected = currentTool == DrawingTool.PEN,
-                    tint = if (currentTool == DrawingTool.PEN) Color(penColor) else Color(0xFFCBD5E1),
-                    onClick = {
-                        if (currentTool == DrawingTool.PEN) showStyleSheet = !showStyleSheet
-                        else currentTool = DrawingTool.PEN
-                    }
-                )
-                ToolButton(
-                    icon = Icons.Default.Brush,
-                    label = "Dolma",
-                    selected = currentTool == DrawingTool.FOUNTAIN_PEN,
-                    tint = if (currentTool == DrawingTool.FOUNTAIN_PEN) Color(penColor) else Color(0xFFCBD5E1),
-                    onClick = {
-                        if (currentTool == DrawingTool.FOUNTAIN_PEN) showStyleSheet = !showStyleSheet
-                        else currentTool = DrawingTool.FOUNTAIN_PEN
-                    }
-                )
-                ToolButton(
-                    icon = Icons.Default.BorderColor,
-                    label = "Fosforlu",
-                    selected = currentTool == DrawingTool.HIGHLIGHTER,
-                    tint = if (currentTool == DrawingTool.HIGHLIGHTER) Color(highlighterColor) else Color(0xFFCBD5E1),
-                    onClick = {
-                        if (currentTool == DrawingTool.HIGHLIGHTER) showStyleSheet = !showStyleSheet
-                        else currentTool = DrawingTool.HIGHLIGHTER
-                    }
-                )
-                ToolButton(
-                    icon = Icons.Default.AutoFixNormal,
-                    label = "Silgi",
-                    selected = currentTool == DrawingTool.ERASER,
-                    tint = if (currentTool == DrawingTool.ERASER) Color(0xFFFCA5A5) else Color(0xFFCBD5E1),
-                    onClick = { currentTool = DrawingTool.ERASER }
-                )
-                ToolButton(
-                    icon = Icons.Default.Highlight,
-                    label = "Lazer",
-                    selected = currentTool == DrawingTool.LASER,
-                    tint = if (currentTool == DrawingTool.LASER) Color(0xFFEF4444) else Color(0xFFCBD5E1),
-                    onClick = { currentTool = DrawingTool.LASER }
-                )
-
-                Spacer(Modifier.width(6.dp))
-                // Color dot shortcut
-                Box(
+            Column {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(Color(activeColor))
-                        .border(2.dp, Color.White, CircleShape)
-                        .clickable { showStyleSheet = !showStyleSheet }
-                )
-
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    Modifier
-                        .height(24.dp)
-                        .width(1.dp)
-                        .background(Color(0xFF334155))
-                )
-                Spacer(Modifier.width(4.dp))
-
-                // Undo / Redo
-                IconButton(
-                    onClick = { undo() },
-                    enabled = undoStack[currentSlideIndex].orEmpty().isNotEmpty()
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
                 ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.Undo,
-                        contentDescription = "Geri al",
-                        tint = if (undoStack[currentSlideIndex].orEmpty().isNotEmpty()) Color.White else Color(0xFF475569)
-                    )
-                }
-                IconButton(
-                    onClick = { redo() },
-                    enabled = redoStack[currentSlideIndex].orEmpty().isNotEmpty()
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.Redo,
-                        contentDescription = "İleri al",
-                        tint = if (redoStack[currentSlideIndex].orEmpty().isNotEmpty()) Color.White else Color(0xFF475569)
-                    )
-                }
-
-                // S Pen Palm Rejection toggle chip
-                FilterChip(
-                    selected = stylusOnlyMode,
-                    onClick = { stylusOnlyMode = !stylusOnlyMode },
-                    label = {
-                        Text(
-                            if (stylusOnlyMode) "S Pen Modu" else "Parmak+Kalem",
-                            fontSize = 11.sp
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            if (stylusOnlyMode) Icons.Default.Draw else Icons.Default.TouchApp,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-
-                // Zoom reset pill
-                if (currentZoom > 1.05f) {
-                    AssistChip(
-                        onClick = { stageViewRef?.resetZoom() },
-                        label = { Text("${(currentZoom * 100).toInt()}%", fontSize = 11.sp) }
-                    )
-                }
-            }
-        }
-
-        // ─── COLOR & THICKNESS POPOVER BAR ───────────────────────────────
-        if (showStyleSheet) {
-            Surface(
-                color = Color(0xFF1E293B),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth()
+                    // Home button (keeps all tabs open!)
+                    IconButton(
+                        onClick = {
+                            persistNow()
+                            onOpenHomeLibrary()
+                        },
+                        modifier = Modifier.size(34.dp)
                     ) {
-                        val palette = if (currentTool == DrawingTool.HIGHLIGHTER) HIGHLIGHTER_COLORS else PEN_COLORS
-                        palette.forEach { c ->
-                            val isSelected = activeColor == c
-                            Box(
-                                modifier = Modifier
-                                    .size(if (isSelected) 32.dp else 26.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(c))
-                                    .border(
-                                        width = if (isSelected) 3.dp else 1.dp,
-                                        color = if (isSelected) Color(0xFF38BDF8) else Color(0xFF64748B),
-                                        shape = CircleShape
-                                    )
-                                    .clickable {
-                                        if (currentTool == DrawingTool.HIGHLIGHTER) highlighterColor = c
-                                        else penColor = c
+                        Icon(Icons.Default.Home, contentDescription = "Kütüphane", tint = TextPrimary, modifier = Modifier.size(20.dp))
+                    }
+
+                    openTabs.forEachIndexed { idx, tab ->
+                        val isActive = idx == activeTabIndex
+                        Surface(
+                            color = if (isActive) CardBg else Color.Transparent,
+                            shape = RoundedCornerShape(10.dp),
+                            border = if (isActive) BorderStroke(1.dp, Hairline) else null,
+                            modifier = Modifier
+                                .padding(horizontal = 3.dp)
+                                .clickable {
+                                    if (!isActive) {
+                                        persistNow()
+                                        onSelectTab(idx)
                                     }
-                            )
-                        }
-                        Spacer(Modifier.weight(1f))
-                        TextButton(
-                            onClick = {
-                                if (currentStrokes.isNotEmpty()) {
-                                    updateCurrentSlideStrokes(emptyList())
                                 }
-                                showStyleSheet = false
-                            }
                         ) {
-                            Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color(0xFFF87171))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Slaytı Temizle", color = Color(0xFFF87171), fontSize = 12.sp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp)
+                            ) {
+                                Text(
+                                    text = tab.title,
+                                    color = if (isActive) AccentBlue else TextSecondary,
+                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 135.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                IconButton(
+                                    onClick = {
+                                        persistNow()
+                                        onCloseTab(idx)
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Sekmeyi Kapat",
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    Spacer(Modifier.height(6.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            if (currentTool == DrawingTool.HIGHLIGHTER) "Fosforlu Kalınlık" else "Kalem Kalınlığı",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 12.sp,
-                            modifier = Modifier.width(115.dp)
-                        )
-                        if (currentTool == DrawingTool.HIGHLIGHTER) {
-                            Slider(
-                                value = highlighterWidthRatio,
-                                onValueChange = { highlighterWidthRatio = it },
-                                valueRange = 0.012f..0.055f,
-                                modifier = Modifier.weight(1f)
-                            )
-                        } else {
-                            Slider(
-                                value = penWidthRatio,
-                                onValueChange = { penWidthRatio = it },
-                                valueRange = 0.0018f..0.014f,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                    // "+" button to open another document in a new tab
+                    IconButton(
+                        onClick = {
+                            persistNow()
+                            onOpenHomeLibrary()
+                        },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Yeni Sekme", tint = TextSecondary, modifier = Modifier.size(18.dp))
                     }
                 }
+                HorizontalDivider(color = Hairline, thickness = 1.dp)
             }
         }
 
-        // ─── MAIN CONTENT: OPTIONAL SLIDE DRAWER + SLIDE STAGE ──────────
+        // ─── TOP CLEAN SAMSUNG NOTES DRAWING TOOLBAR ─────────────────
+        Surface(
+            color = CardBg,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                ) {
+                    IconButton(onClick = { showSlideList = !showSlideList }) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ViewList,
+                            contentDescription = "Sayfalar",
+                            tint = if (showSlideList) AccentBlue else TextSecondary
+                        )
+                    }
+
+                    Box(Modifier.height(22.dp).width(1.dp).background(Hairline))
+                    Spacer(Modifier.width(4.dp))
+
+                    // KALEM + ANCHORED POPUP
+                    Box {
+                        ToolButton(
+                            icon = Icons.Default.Edit,
+                            label = "Kalem",
+                            selected = currentTool == DrawingTool.PEN,
+                            iconTint = if (currentTool == DrawingTool.PEN) Color(penColor) else TextSecondary,
+                            onClick = {
+                                if (currentTool == DrawingTool.PEN) {
+                                    openPopupTool = if (openPopupTool == DrawingTool.PEN) null else DrawingTool.PEN
+                                } else {
+                                    currentTool = DrawingTool.PEN
+                                    openPopupTool = null
+                                }
+                            }
+                        )
+                        DropdownMenu(
+                            expanded = openPopupTool == DrawingTool.PEN,
+                            onDismissRequest = { openPopupTool = null },
+                            shape = RoundedCornerShape(16.dp),
+                            containerColor = CardBg,
+                            shadowElevation = 8.dp
+                        ) {
+                            PenStylePopupContent(
+                                title = "Kalem Ayarları",
+                                palette = PEN_COLORS,
+                                selectedColor = penColor,
+                                onSelectColor = { penColor = it },
+                                onOpenFullColorPicker = {
+                                    openPopupTool = null
+                                    showColorPicker = true
+                                },
+                                widthValue = penWidthRatio,
+                                widthRange = 0.001f..0.015f,
+                                onWidthChange = { penWidthRatio = it },
+                                onClearSlide = {
+                                    if (currentStrokes.isNotEmpty()) updateCurrentSlideStrokes(emptyList())
+                                    openPopupTool = null
+                                }
+                            )
+                        }
+                    }
+
+                    // DOLMA KALEM + ANCHORED POPUP
+                    Box {
+                        ToolButton(
+                            icon = Icons.Default.Brush,
+                            label = "Dolma",
+                            selected = currentTool == DrawingTool.FOUNTAIN_PEN,
+                            iconTint = if (currentTool == DrawingTool.FOUNTAIN_PEN) Color(penColor) else TextSecondary,
+                            onClick = {
+                                if (currentTool == DrawingTool.FOUNTAIN_PEN) {
+                                    openPopupTool = if (openPopupTool == DrawingTool.FOUNTAIN_PEN) null else DrawingTool.FOUNTAIN_PEN
+                                } else {
+                                    currentTool = DrawingTool.FOUNTAIN_PEN
+                                    openPopupTool = null
+                                }
+                            }
+                        )
+                        DropdownMenu(
+                            expanded = openPopupTool == DrawingTool.FOUNTAIN_PEN,
+                            onDismissRequest = { openPopupTool = null },
+                            shape = RoundedCornerShape(16.dp),
+                            containerColor = CardBg,
+                            shadowElevation = 8.dp
+                        ) {
+                            PenStylePopupContent(
+                                title = "Dolma Kalem Ayarları",
+                                palette = PEN_COLORS,
+                                selectedColor = penColor,
+                                onSelectColor = { penColor = it },
+                                onOpenFullColorPicker = {
+                                    openPopupTool = null
+                                    showColorPicker = true
+                                },
+                                widthValue = penWidthRatio,
+                                widthRange = 0.001f..0.015f,
+                                onWidthChange = { penWidthRatio = it },
+                                onClearSlide = {
+                                    if (currentStrokes.isNotEmpty()) updateCurrentSlideStrokes(emptyList())
+                                    openPopupTool = null
+                                }
+                            )
+                        }
+                    }
+
+                    // FOSFORLU + ANCHORED POPUP
+                    Box {
+                        ToolButton(
+                            icon = Icons.Default.BorderColor,
+                            label = "Fosforlu",
+                            selected = currentTool == DrawingTool.HIGHLIGHTER,
+                            iconTint = if (currentTool == DrawingTool.HIGHLIGHTER) Color(0xFFCA8A04) else TextSecondary,
+                            onClick = {
+                                if (currentTool == DrawingTool.HIGHLIGHTER) {
+                                    openPopupTool = if (openPopupTool == DrawingTool.HIGHLIGHTER) null else DrawingTool.HIGHLIGHTER
+                                } else {
+                                    currentTool = DrawingTool.HIGHLIGHTER
+                                    openPopupTool = null
+                                }
+                            }
+                        )
+                        DropdownMenu(
+                            expanded = openPopupTool == DrawingTool.HIGHLIGHTER,
+                            onDismissRequest = { openPopupTool = null },
+                            shape = RoundedCornerShape(16.dp),
+                            containerColor = CardBg,
+                            shadowElevation = 8.dp
+                        ) {
+                            PenStylePopupContent(
+                                title = "Fosforlu Kalem",
+                                palette = HIGHLIGHTER_COLORS,
+                                selectedColor = highlighterColor,
+                                onSelectColor = { highlighterColor = it },
+                                onOpenFullColorPicker = {
+                                    openPopupTool = null
+                                    showColorPicker = true
+                                },
+                                widthValue = highlighterWidthRatio,
+                                widthRange = 0.010f..0.055f,
+                                onWidthChange = { highlighterWidthRatio = it },
+                                opacityValue = highlighterAlpha,
+                                onOpacityChange = { highlighterAlpha = it },
+                                autoTextSize = highlighterAutoTextSize,
+                                onAutoTextSizeChange = { enabled ->
+                                    highlighterAutoTextSize = enabled
+                                    store.setHighlighterAutoTextSize(enabled)
+                                },
+                                onClearSlide = {
+                                    if (currentStrokes.isNotEmpty()) updateCurrentSlideStrokes(emptyList())
+                                    openPopupTool = null
+                                }
+                            )
+                        }
+                    }
+
+                    // BANT (STUDY TAPE) + ANCHORED POPUP
+                    Box {
+                        ToolButton(
+                            icon = Icons.Default.ViewHeadline,
+                            label = "Bant",
+                            selected = currentTool == DrawingTool.TAPE,
+                            iconTint = if (currentTool == DrawingTool.TAPE) Color(tapeColor) else TextSecondary,
+                            onClick = {
+                                if (currentTool == DrawingTool.TAPE) {
+                                    openPopupTool = if (openPopupTool == DrawingTool.TAPE) null else DrawingTool.TAPE
+                                } else {
+                                    currentTool = DrawingTool.TAPE
+                                    openPopupTool = null
+                                }
+                            }
+                        )
+                        DropdownMenu(
+                            expanded = openPopupTool == DrawingTool.TAPE,
+                            onDismissRequest = { openPopupTool = null },
+                            shape = RoundedCornerShape(16.dp),
+                            containerColor = CardBg,
+                            shadowElevation = 8.dp
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .width(290.dp)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text("Çalışma Bandı", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = TextPrimary)
+                                Text(
+                                    "Yazıların üstünü kapatın, dokununca saydamlaşır.",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                                ) {
+                                    TAPE_COLORS.forEach { c ->
+                                        val isSel = tapeColor == c
+                                        Box(
+                                            modifier = Modifier
+                                                .size(if (isSel) 28.dp else 24.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(c))
+                                                .border(
+                                                    width = if (isSel) 2.5.dp else 1.dp,
+                                                    color = if (isSel) AccentBlue else Color(0xFFCBD5E1),
+                                                    shape = CircleShape
+                                                )
+                                                .clickable { tapeColor = c }
+                                        )
+                                    }
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.sweepGradient(
+                                                    listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)
+                                                )
+                                            )
+                                            .border(1.5.dp, Color.White, CircleShape)
+                                            .clickable {
+                                                openPopupTool = null
+                                                showColorPicker = true
+                                            }
+                                    ) {
+                                        Icon(Icons.Default.Add, contentDescription = "Özel Renk", tint = Color.White, modifier = Modifier.size(15.dp))
+                                    }
+                                }
+                                val tapeDisplay = (tapeWidthRatio * 1000f).toInt()
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Kalınlık", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(54.dp))
+                                    Slider(
+                                        value = tapeWidthRatio,
+                                        onValueChange = { tapeWidthRatio = it },
+                                        valueRange = 0.014f..0.065f,
+                                        enabled = !tapeAutoTextSize,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Surface(color = AccentBlueSoft, shape = RoundedCornerShape(8.dp)) {
+                                        Text(
+                                            if (tapeAutoTextSize) "Oto" else "$tapeDisplay",
+                                            color = AccentBlue,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Yazı boyutuna uydur", color = TextPrimary, fontSize = 12.sp)
+                                    Switch(
+                                        checked = tapeAutoTextSize,
+                                        onCheckedChange = { enabled ->
+                                            tapeAutoTextSize = enabled
+                                            store.setTapeAutoTextSize(enabled)
+                                        }
+                                    )
+                                }
+                                HorizontalDivider(color = Hairline)
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            setAllTapesRevealed(false)
+                                            openPopupTool = null
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Tümünü Kapat", fontSize = 11.sp)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = {
+                                            setAllTapesRevealed(true)
+                                            openPopupTool = null
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Tümünü Aç", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // SİLGİ + ANCHORED POPUP
+                    Box {
+                        ToolButton(
+                            icon = Icons.Default.AutoFixNormal,
+                            label = if (eraserMode == EraserMode.PIXEL) "Piksel Sil" else "Silgi",
+                            selected = currentTool == DrawingTool.ERASER,
+                            iconTint = if (currentTool == DrawingTool.ERASER) Color(0xFFDC2626) else TextSecondary,
+                            onClick = {
+                                if (currentTool == DrawingTool.ERASER) {
+                                    openPopupTool = if (openPopupTool == DrawingTool.ERASER) null else DrawingTool.ERASER
+                                } else {
+                                    currentTool = DrawingTool.ERASER
+                                    openPopupTool = DrawingTool.ERASER
+                                }
+                            }
+                        )
+                        DropdownMenu(
+                            expanded = openPopupTool == DrawingTool.ERASER,
+                            onDismissRequest = { openPopupTool = null },
+                            shape = RoundedCornerShape(16.dp),
+                            containerColor = CardBg,
+                            shadowElevation = 8.dp
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .width(270.dp)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text("Silgi Türü", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = TextPrimary)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = eraserMode == EraserMode.OBJECT,
+                                        onClick = { eraserMode = EraserMode.OBJECT },
+                                        label = { Text("Nesne Silgisi", fontSize = 12.sp) }
+                                    )
+                                    FilterChip(
+                                        selected = eraserMode == EraserMode.PIXEL,
+                                        onClick = { eraserMode = EraserMode.PIXEL },
+                                        label = { Text("Piksel Silgisi", fontSize = 12.sp) }
+                                    )
+                                }
+                                if (eraserMode == EraserMode.PIXEL) {
+                                    val eraserDisplayVal = (pixelEraserRadiusRatio * 1000f).toInt()
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("Boyut", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(46.dp))
+                                        Slider(
+                                            value = pixelEraserRadiusRatio,
+                                            onValueChange = { pixelEraserRadiusRatio = it },
+                                            valueRange = 0.008f..0.065f,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Surface(color = Color(0xFFFEF2F2), shape = RoundedCornerShape(8.dp)) {
+                                            Text(
+                                                "$eraserDisplayVal",
+                                                color = Color(0xFFDC2626),
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 12.sp,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(color = Hairline)
+                                TextButton(
+                                    onClick = {
+                                        if (currentStrokes.isNotEmpty()) updateCurrentSlideStrokes(emptyList())
+                                        openPopupTool = null
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color(0xFFDC2626))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Slayttaki Tüm Çizimleri Sil", color = Color(0xFFDC2626), fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    ToolButton(
+                        icon = Icons.Default.Highlight,
+                        label = "Lazer",
+                        selected = currentTool == DrawingTool.LASER,
+                        iconTint = if (currentTool == DrawingTool.LASER) Color(0xFFEF4444) else TextSecondary,
+                        onClick = {
+                            openPopupTool = null
+                            currentTool = DrawingTool.LASER
+                        }
+                    )
+
+                    ToolButton(
+                        icon = Icons.Default.OpenWith,
+                        label = "Seç",
+                        selected = currentTool == DrawingTool.SELECT,
+                        iconTint = if (currentTool == DrawingTool.SELECT) AccentBlue else TextSecondary,
+                        onClick = {
+                            openPopupTool = null
+                            currentTool = DrawingTool.SELECT
+                        }
+                    )
+
+                    ToolButton(
+                        icon = Icons.Default.AddPhotoAlternate,
+                        label = "Görsel",
+                        selected = false,
+                        iconTint = TextSecondary,
+                        onClick = {
+                            openPopupTool = null
+                            imagePicker.launch("image/*")
+                        }
+                    )
+
+                    ToolButton(
+                        icon = Icons.Default.NoteAdd,
+                        label = "Sayfa +",
+                        selected = false,
+                        iconTint = TextSecondary,
+                        onClick = {
+                            openPopupTool = null
+                            showAddPageDialog = true
+                        }
+                    )
+
+                    // ─── QUICK COLOR SHORTCUTS (0..6 customizable slots) ───
+                    if (quickColorCount > 0) {
+                        Spacer(Modifier.width(4.dp))
+                        Box(Modifier.height(22.dp).width(1.dp).background(Hairline))
+                        Spacer(Modifier.width(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            quickColors.take(quickColorCount).forEachIndexed { idx, c ->
+                                val isSel = activeColor == c
+                                Box(
+                                    modifier = Modifier
+                                        .size(if (isSel) 26.dp else 22.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(c))
+                                        .border(
+                                            width = if (isSel) 2.5.dp else 1.dp,
+                                            color = if (isSel) AccentBlue else Color(0xFFCBD5E1),
+                                            shape = CircleShape
+                                        )
+                                        .clickable {
+                                            openPopupTool = null
+                                            when (currentTool) {
+                                                DrawingTool.HIGHLIGHTER -> highlighterColor = c
+                                                DrawingTool.TAPE -> tapeColor = c
+                                                else -> penColor = c
+                                            }
+                                        }
+                                )
+                            }
+                        }
+                    }
+
+                    // ─── QUICK THICKNESS SHORTCUTS (0..3 customizable slots) ─
+                    if (quickWidthCount > 0) {
+                        Spacer(Modifier.width(6.dp))
+                        Box(Modifier.height(22.dp).width(1.dp).background(Hairline))
+                        Spacer(Modifier.width(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            quickWidths.take(quickWidthCount).forEach { wVal ->
+                                val isSel = kotlin.math.abs(penWidthRatio - wVal) < 0.0005f
+                                val dotSizeDp = (5f + (wVal / 0.015f) * 11f).coerceIn(5f, 16f).dp
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isSel) AccentBlueSoft else Color.Transparent)
+                                        .border(
+                                            width = if (isSel) 1.5.dp else 1.dp,
+                                            color = if (isSel) AccentBlue else Hairline,
+                                            shape = CircleShape
+                                        )
+                                        .clickable {
+                                            openPopupTool = null
+                                            penWidthRatio = wVal
+                                        }
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(dotSizeDp)
+                                            .clip(CircleShape)
+                                            .background(if (isSel) AccentBlue else TextPrimary)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Toolbar shortcut settings button (configure color/thickness counts & presets!)
+                    IconButton(
+                        onClick = {
+                            openPopupTool = null
+                            showToolbarSettings = true
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Default.Tune, contentDescription = "Kısayol Ayarları", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                    }
+
+                    Spacer(Modifier.width(4.dp))
+                    Box(Modifier.height(22.dp).width(1.dp).background(Hairline))
+                    Spacer(Modifier.width(2.dp))
+
+                    IconButton(
+                        onClick = { undo() },
+                        enabled = undoHistory.isNotEmpty()
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Undo,
+                            contentDescription = "Geri al",
+                            tint = if (undoHistory.isNotEmpty()) TextPrimary else Color(0xFFD1D5DB)
+                        )
+                    }
+                    IconButton(
+                        onClick = { redo() },
+                        enabled = redoHistory.isNotEmpty()
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Redo,
+                            contentDescription = "İleri al",
+                            tint = if (redoHistory.isNotEmpty()) TextPrimary else Color(0xFFD1D5DB)
+                        )
+                    }
+
+                    FilterChip(
+                        selected = scrollMode == PageScrollMode.VERTICAL_SCROLL,
+                        onClick = {
+                            scrollMode = if (scrollMode == PageScrollMode.PAGED) {
+                                PageScrollMode.VERTICAL_SCROLL
+                            } else {
+                                PageScrollMode.PAGED
+                            }
+                            persistNow()
+                        },
+                        label = {
+                            Text(
+                                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) "Dikey Kaydır" else "Sayfa Sayfa",
+                                fontSize = 11.sp
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) Icons.Default.ViewStream else Icons.Default.ViewCarousel,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+
+                    FilterChip(
+                        selected = stylusOnlyMode,
+                        onClick = { stylusOnlyMode = !stylusOnlyMode },
+                        label = {
+                            Text(if (stylusOnlyMode) "S Pen" else "Parmak+Kalem", fontSize = 11.sp)
+                        },
+                        leadingIcon = {
+                            Icon(
+                                if (stylusOnlyMode) Icons.Default.Draw else Icons.Default.TouchApp,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+
+                    val shownZoom = if (scrollMode == PageScrollMode.VERTICAL_SCROLL) verticalZoomScale else currentZoom
+                    if (shownZoom > 1.05f) {
+                        AssistChip(
+                            onClick = {
+                                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
+                                    verticalZoomScale = 1f
+                                    verticalPanXPx = 0f
+                                } else {
+                                    stageViewRef?.resetZoom()
+                                }
+                            },
+                            label = { Text("${(shownZoom * 100).toInt()}%", fontSize = 11.sp) }
+                        )
+                    }
+
+                    IconButton(onClick = onToggleDarkMode) {
+                        Icon(
+                            imageVector = if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                            contentDescription = "Tema Değiştir",
+                            tint = TextSecondary
+                        )
+                    }
+                }
+                HorizontalDivider(color = Hairline, thickness = 1.dp)
+            }
+        }
+
+        // ─── MAIN STAGE: VISUAL THUMBNAIL DRAWER + SLIDE/PDF CANVAS ──
         Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (showSlideList) {
                 Surface(
-                    color = Color(0xFF111827),
+                    color = CardBg,
                     modifier = Modifier
-                        .width(210.dp)
+                        .width(186.dp)
                         .fillMaxHeight()
                 ) {
-                    LazyColumn(
-                        contentPadding = PaddingValues(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(presentation.slides, key = { it.index }) { sl ->
-                            val selected = sl.index == currentSlideIndex
-                            val strokeCount = strokesBySlide[sl.index]?.size ?: 0
-                            Card(
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (selected) Color(0xFF1E3A5F) else Color(0xFF1E293B)
-                                ),
-                                shape = RoundedCornerShape(10.dp),
+                    Row {
+                        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                            LazyColumn(
+                                contentPadding = PaddingValues(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                items(activeSlides, key = { "${it.index}_${it.title}_${it.pageTemplate}" }) { sl ->
+                                    val selected = sl.index == currentSlideIndex
+                                    val strokeCount = strokesBySlide[sl.index]?.size ?: 0
+                                    val slideImages = imagesBySlide[sl.index].orEmpty()
+                                    val imgCount = slideImages.size
+                                    val thumbBmp = thumbnailCache[sl.index]
+
+                                    LaunchedEffect(sl.index, sl.title, sl.pageTemplate, activeSlides.size, slideImages) {
+                                        val generated = withContext(Dispatchers.Default) {
+                                            SlideCanvasRenderer.renderThumbnail(
+                                                slide = sl,
+                                                aspectRatio = presentation.aspectRatio,
+                                                slideWidthPt = presentation.slideWidthPt,
+                                                bitmapCache = bitmapCache,
+                                                thumbWidthPx = 280,
+                                                userImages = slideImages
+                                            )
+                                        }
+                                        thumbnailCache[sl.index] = generated
+                                    }
+
+                                    Surface(
+                                        color = if (selected) AccentBlueSoft else AppBg,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            width = if (selected) 2.dp else 1.dp,
+                                            color = if (selected) AccentBlue else Hairline
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                currentSlideIndex = sl.index
+                                                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
+                                                    scope.launch { verticalListState.animateScrollToItem(sl.index) }
+                                                } else {
+                                                    stageViewRef?.resetZoom()
+                                                }
+                                                persistNow()
+                                            }
+                                    ) {
+                                        Column(modifier = Modifier.padding(6.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .aspectRatio(presentation.aspectRatio.coerceIn(0.65f, 1.95f))
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(Color.White)
+                                                    .border(0.5.dp, Hairline, RoundedCornerShape(6.dp)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (thumbBmp != null && !thumbBmp.isRecycled) {
+                                                    Image(
+                                                        bitmap = thumbBmp.asImageBitmap(),
+                                                        contentDescription = sl.title,
+                                                        contentScale = ContentScale.Fit,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                } else {
+                                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                                }
+                                            }
+                                            Spacer(Modifier.height(5.dp))
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    "${sl.index + 1}",
+                                                    color = if (selected) AccentBlue else TextPrimary,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 11.sp
+                                                )
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    if (sl.animationSteps.isNotEmpty()) {
+                                                        Text("▶${sl.animationSteps.size}", color = Color(0xFFD97706), fontSize = 10.sp)
+                                                    }
+                                                    if (strokeCount > 0) {
+                                                        Text("✎$strokeCount", color = AccentBlue, fontSize = 10.sp)
+                                                    }
+                                                    if (imgCount > 0) {
+                                                        Text("🖼$imgCount", color = Color(0xFF16A34A), fontSize = 10.sp)
+                                                    }
+                                                    if (activeSlides.size > 1) {
+                                                        IconButton(
+                                                            onClick = { slideIndexPendingDelete = sl.index },
+                                                            modifier = Modifier.size(20.dp)
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.DeleteOutline,
+                                                                contentDescription = "Sayfayı Sil",
+                                                                tint = Color(0xFFDC2626),
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = Hairline)
+                            TextButton(
+                                onClick = { showAddPageDialog = true },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
-                                        currentSlideIndex = sl.index
-                                        stageViewRef?.resetZoom()
-                                        persistNow()
-                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
                             ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            "${sl.index + 1}.",
-                                            color = Color(0xFF38BDF8),
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            sl.title,
-                                            color = Color.White,
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.padding(top = 4.dp)
-                                    ) {
-                                        if (sl.animationSteps.isNotEmpty()) {
-                                            Text(
-                                                "▶ ${sl.animationSteps.size} anim",
-                                                color = Color(0xFFFBBF24),
-                                                fontSize = 10.sp
-                                            )
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Sayfa Ekle", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Box(Modifier.fillMaxHeight().width(1.dp).background(Hairline))
+                    }
+                }
+            }
+
+            // Sync currentSlideIndex while scrolling in Vertical Scroll mode
+            LaunchedEffect(verticalListState.firstVisibleItemIndex, scrollMode) {
+                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
+                    val visIdx = verticalListState.firstVisibleItemIndex.coerceIn(0, (activeSlides.size - 1).coerceAtLeast(0))
+                    if (visIdx != currentSlideIndex) {
+                        currentSlideIndex = visIdx
+                    }
+                }
+            }
+
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clipToBounds()
+                    // Observe S Pen hover/touch WITHOUT calling change.consume()!
+                    // Calling change.consume() on Initial pass causes Compose's AndroidView
+                    // PointerInteropFilter to send ACTION_CANCEL and kill the first S Pen stroke!
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val now = System.currentTimeMillis()
+                                val hasStylus = event.changes.any {
+                                    it.type == PointerType.Stylus || it.type == PointerType.Eraser
+                                }
+                                if (hasStylus) {
+                                    lastStylusStageMs = now
+                                    isStylusHoveringStage = event.type != PointerEventType.Exit
+                                }
+                            }
+                        }
+                    }
+            ) {
+                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
+                    // Match Paged mode's exact 100% fit-to-viewport page size AND scale ALL pages together synchronously!
+                    val density = LocalDensity.current
+                    val viewportW = maxWidth
+                    val viewportWPx = with(density) { viewportW.toPx() }
+                    val availW = (viewportW - 28.dp).coerceAtLeast(160.dp)
+                    val availH = (maxHeight - 28.dp).coerceAtLeast(160.dp)
+                    val ratio = presentation.aspectRatio.coerceIn(0.45f, 2.2f)
+                    val basePageW = if (availW / availH > ratio) availH * ratio else availW
+                    val basePageH = basePageW / ratio
+
+                    val zoomedPageW = basePageW * verticalZoomScale
+                    val zoomedPageH = basePageH * verticalZoomScale
+                    val maxPanXPx = with(density) {
+                        ((zoomedPageW - viewportW).toPx() * 0.5f + 24.dp.toPx()).coerceAtLeast(0f)
+                    }
+
+                    // Parent-level 2-finger focal-point pinch-zoom & pan (works in BOTH S Pen Mode AND Finger+Pen Mode!)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(basePageW, viewportWPx) {
+                                awaitEachGesture {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val now = System.currentTimeMillis()
+                                        if (isStylusHoveringStage || (now - lastStylusStageMs) < 420L) {
+                                            if (event.changes.none { it.pressed }) break
+                                            continue
                                         }
-                                        if (strokeCount > 0) {
-                                            Text(
-                                                "✎ $strokeCount çizim",
-                                                color = Color(0xFF34D399),
-                                                fontSize = 10.sp
-                                            )
+                                        val activeFingers = event.changes.filter {
+                                            it.pressed && it.type != PointerType.Stylus && it.type != PointerType.Eraser
                                         }
+                                        if (activeFingers.size >= 2) {
+                                            val zoomChange = event.calculateZoom()
+                                            val panChange = event.calculatePan()
+                                            val centroid = event.calculateCentroid(useCurrent = true)
+
+                                            if (zoomChange != 1f || panChange.x != 0f || panChange.y != 0f) {
+                                                val prevZoom = verticalZoomScale
+                                                val nextZoom = (prevZoom * zoomChange).coerceIn(1f, 4f)
+                                                val factor = nextZoom / prevZoom
+
+                                                if (nextZoom <= 1.02f) {
+                                                    verticalPanXPx = 0f
+                                                } else {
+                                                    val newZoomW = basePageW * nextZoom
+                                                    val limX = with(density) {
+                                                        ((newZoomW - viewportW).toPx() * 0.5f + 24.dp.toPx()).coerceAtLeast(0f)
+                                                    }
+                                                    val focalFromCenterX = centroid.x - viewportWPx * 0.5f
+                                                    val newPanX = (verticalPanXPx - focalFromCenterX) * factor + focalFromCenterX + panChange.x
+                                                    verticalPanXPx = newPanX.coerceIn(-limX, limX)
+                                                }
+
+                                                verticalZoomScale = nextZoom
+
+                                                // Scroll LazyColumn by the exact vertical focal-point shift so the spot under your fingers stays pinned!
+                                                val localY = verticalListState.firstVisibleItemScrollOffset + centroid.y
+                                                val scrollDeltaY = localY * (factor - 1f) - panChange.y
+                                                if (scrollDeltaY != 0f) {
+                                                    verticalListState.dispatchRawDelta(scrollDeltaY)
+                                                }
+                                            }
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                        if (event.changes.none { it.pressed }) break
                                     }
+                                }
+                            }
+                    ) {
+                        LazyColumn(
+                            state = verticalListState,
+                            userScrollEnabled = !isStylusHoveringStage,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            contentPadding = PaddingValues(vertical = 14.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(activeSlides, key = { "v_${it.index}_${it.title}_${it.pageTemplate}" }) { pageSlide ->
+                                val pageIdx = pageSlide.index
+                                val pageStrokes = strokesBySlide[pageIdx].orEmpty()
+                                val pageImages = imagesBySlide[pageIdx].orEmpty()
+
+                                Box(
+                                    modifier = Modifier
+                                        .offset { IntOffset(verticalPanXPx.coerceIn(-maxPanXPx, maxPanXPx).roundToInt(), 0) }
+                                        .requiredSize(width = zoomedPageW, height = zoomedPageH)
+                                        .clipToBounds()
+                                ) {
+                                    AndroidView(
+                                        factory = { ctx -> SlideStageView(ctx) },
+                                        update = { view ->
+                                            view.slide = pageSlide
+                                            view.slideAspectRatio = presentation.aspectRatio
+                                            view.slideWidthPt = presentation.slideWidthPt
+                                            view.bitmapCache = bitmapCache
+                                            view.animationModeEnabled = false
+                                            view.completedStepCount = pageSlide.animationSteps.size
+                                            view.activeStepIndex = -1
+                                            view.activeStepProgress = 1f
+                                            view.strokes = pageStrokes
+                                            view.userImages = pageImages
+                                            view.selectedImageId = if (currentSlideIndex == pageIdx) selectedImageId else null
+                                            view.currentTool = currentTool
+                                            view.eraserMode = eraserMode
+                                            view.pixelEraserRadiusRatio = pixelEraserRadiusRatio
+                                            view.currentColorArgb = activeColor
+                                            view.penWidthRatio = penWidthRatio
+                                            view.highlighterWidthRatio = highlighterWidthRatio
+                                            view.tapeWidthRatio = tapeWidthRatio
+                                            view.highlighterAlpha = highlighterAlpha
+                                            view.highlighterAutoTextSize = highlighterAutoTextSize
+                                            view.tapeAutoTextSize = tapeAutoTextSize
+                                            view.stylusOnlyMode = stylusOnlyMode
+                                            view.externalStylusHovering = isStylusHoveringStage
+                                            view.allowParentScrollOnFinger = true
+                                            view.useExternalZoom = true
+                                            view.onExternalPinchDelta = null
+                                            view.onStrokeCommitted = { newStroke ->
+                                                currentSlideIndex = pageIdx
+                                                pushUndoSnapshot()
+                                                strokesBySlide[pageIdx] = strokesBySlide[pageIdx].orEmpty() + newStroke
+                                                persistNow()
+                                            }
+                                            view.onStrokesReplaced = { updatedStrokes ->
+                                                currentSlideIndex = pageIdx
+                                                pushUndoSnapshot()
+                                                strokesBySlide[pageIdx] = updatedStrokes
+                                                persistNow()
+                                            }
+                                            view.onTapeToggled = { tapeId ->
+                                                toggleTapeOnSlide(pageIdx, tapeId)
+                                            }
+                                            view.onImagesChanged = { updatedImgs ->
+                                                currentSlideIndex = pageIdx
+                                                updateSlideImages(pageIdx, updatedImgs)
+                                            }
+                                            view.onSelectedImageChanged = { selId ->
+                                                currentSlideIndex = pageIdx
+                                                selectedImageId = selId
+                                            }
+                                            view.onRequestLassoRecolor = { ids ->
+                                                lassoRecolorTarget = pageIdx to ids
+                                            }
+                                            view.onStylusHoverActiveChanged = { hovering ->
+                                                lastStylusStageMs = System.currentTimeMillis()
+                                                isStylusHoveringStage = hovering
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxSize().clipToBounds()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    AndroidView(
+                        factory = { ctx ->
+                            SlideStageView(ctx).also { view ->
+                                stageViewRef = view
+                                view.onZoomChanged = { z -> currentZoom = z }
+                            }
+                        },
+                        update = { view ->
+                            view.slide = currentSlide
+                            view.slideAspectRatio = presentation.aspectRatio
+                            view.slideWidthPt = presentation.slideWidthPt
+                            view.bitmapCache = bitmapCache
+                            view.animationModeEnabled = animationModeEnabled
+                            view.completedStepCount = completedSteps
+                            view.activeStepIndex = activeStepIndex
+                            view.activeStepProgress = animProgress.value
+                            view.strokes = currentStrokes
+                            view.userImages = currentImages
+                            view.selectedImageId = selectedImageId
+                            view.currentTool = currentTool
+                            view.eraserMode = eraserMode
+                            view.pixelEraserRadiusRatio = pixelEraserRadiusRatio
+                            view.currentColorArgb = activeColor
+                            view.penWidthRatio = penWidthRatio
+                            view.highlighterWidthRatio = highlighterWidthRatio
+                            view.tapeWidthRatio = tapeWidthRatio
+                            view.highlighterAlpha = highlighterAlpha
+                            view.highlighterAutoTextSize = highlighterAutoTextSize
+                            view.tapeAutoTextSize = tapeAutoTextSize
+                            view.stylusOnlyMode = stylusOnlyMode
+                            view.externalStylusHovering = isStylusHoveringStage
+                            view.allowParentScrollOnFinger = false
+                            view.useExternalZoom = false
+                            view.onStrokeCommitted = { newStroke ->
+                                updateCurrentSlideStrokes(currentStrokes + newStroke)
+                            }
+                            view.onStrokesReplaced = { updatedStrokes ->
+                                updateCurrentSlideStrokes(updatedStrokes)
+                            }
+                            view.onTapeToggled = { tapeId ->
+                                toggleTapeOnSlide(currentSlideIndex, tapeId)
+                            }
+                            view.onImagesChanged = { updatedImgs ->
+                                updateSlideImages(currentSlideIndex, updatedImgs)
+                            }
+                            view.onSelectedImageChanged = { selId ->
+                                selectedImageId = selId
+                            }
+                            view.onRequestLassoRecolor = { ids ->
+                                lassoRecolorTarget = currentSlideIndex to ids
+                            }
+                            view.onStylusHoverActiveChanged = { hovering ->
+                                lastStylusStageMs = System.currentTimeMillis()
+                                isStylusHoveringStage = hovering
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize().clipToBounds()
+                    )
+                }
+
+                // ─── COMPACT FLOATING NAVIGATION & ANIMATION PILL ────────────
+                Surface(
+                    color = CardBg.copy(alpha = 0.94f),
+                    shape = RoundedCornerShape(24.dp),
+                    shadowElevation = 8.dp,
+                    border = BorderStroke(1.dp, Hairline),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 10.dp, start = 12.dp, end = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        IconButton(
+                            onClick = { playPrevAnimationOrSlide() },
+                            enabled = currentSlideIndex > 0 || (animationModeEnabled && completedSteps > 0),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Önceki",
+                                tint = if (currentSlideIndex > 0 || (animationModeEnabled && completedSteps > 0)) TextPrimary else TextSecondary.copy(alpha = 0.35f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        Text(
+                            text = "${currentSlideIndex + 1} / ${activeSlides.size}",
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+
+                        if (totalAnimSteps > 0) {
+                            FilterChip(
+                                selected = animationModeEnabled,
+                                onClick = {
+                                    animationModeEnabled = !animationModeEnabled
+                                    completedSteps = 0
+                                    activeStepIndex = -1
+                                },
+                                label = {
+                                    Text(
+                                        if (animationModeEnabled) "$completedSteps/$totalAnimSteps" else "Tümü",
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (animationModeEnabled) Icons.Default.PlayArrow else Icons.Default.Visibility,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                },
+                                modifier = Modifier.height(30.dp)
+                            )
+
+                            if (animationModeEnabled && completedSteps > 0) {
+                                IconButton(
+                                    onClick = {
+                                        completedSteps = 0
+                                        activeStepIndex = -1
+                                    },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Replay,
+                                        contentDescription = "Başa sar",
+                                        tint = AccentBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        val canGoNext = (animationModeEnabled && completedSteps < totalAnimSteps) ||
+                            currentSlideIndex < activeSlides.lastIndex
+                        FilledIconButton(
+                            onClick = { playNextAnimationOrSlide() },
+                            enabled = canGoNext,
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = AccentBlue,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                if (animationModeEnabled && completedSteps < totalAnimSteps) Icons.Default.PlayArrow
+                                else Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = "Sonraki",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showColorPicker) {
+        ColorPickerDialog(
+            initialColorArgb = activeColor,
+            onDismiss = { showColorPicker = false },
+            onColorSelected = { chosen ->
+                when (currentTool) {
+                    DrawingTool.HIGHLIGHTER -> highlighterColor = chosen
+                    DrawingTool.TAPE -> tapeColor = chosen
+                    else -> penColor = chosen
+                }
+                showColorPicker = false
+            }
+        )
+    }
+
+    // ─── TOOLBAR QUICK SHORTCUTS SETTINGS DIALOG ─────────────────────
+    if (showToolbarSettings) {
+        AlertDialog(
+            onDismissRequest = { showToolbarSettings = false },
+            title = { Text("Üst Çubuk Kısayolları", fontWeight = FontWeight.SemiBold, fontSize = 18.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    // Quick Color Count (0..6)
+                    Text("Hızlı Renk Sayısı (En fazla 6)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = TextPrimary)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                    ) {
+                        (0..6).forEach { count ->
+                            FilterChip(
+                                selected = quickColorCount == count,
+                                onClick = {
+                                    quickColorCount = count
+                                    store.setQuickColorCount(count)
+                                },
+                                label = { Text("$count", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    if (quickColorCount > 0) {
+                        Text("Düzenlemek için bir renge dokunun:", fontSize = 11.sp, color = TextSecondary)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            quickColors.take(quickColorCount).forEachIndexed { idx, c ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(c))
+                                        .border(1.5.dp, Hairline, CircleShape)
+                                        .clickable { editingQuickColorSlot = idx }
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = Hairline)
+
+                    // Quick Thickness Count (0..3)
+                    Text("Hızlı Kalınlık Sayısı (En fazla 3)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = TextPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        (0..3).forEach { count ->
+                            FilterChip(
+                                selected = quickWidthCount == count,
+                                onClick = {
+                                    quickWidthCount = count
+                                    store.setQuickWidthCount(count)
+                                },
+                                label = { Text("$count", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    if (quickWidthCount > 0) {
+                        (0 until quickWidthCount).forEach { idx ->
+                            val wVal = quickWidths[idx]
+                            val disp = (wVal * 1000f).toInt()
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("${idx + 1}.", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = TextSecondary, modifier = Modifier.width(20.dp))
+                                Slider(
+                                    value = wVal,
+                                    onValueChange = { newVal ->
+                                        quickWidths[idx] = newVal
+                                        store.setQuickWidths(quickWidths.toList())
+                                    },
+                                    valueRange = 0.001f..0.015f,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Surface(color = AccentBlueSoft, shape = RoundedCornerShape(8.dp)) {
+                                    Text(
+                                        "$disp",
+                                        color = AccentBlue,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
                                 }
                             }
                         }
                     }
                 }
+            },
+            confirmButton = {
+                Button(onClick = { showToolbarSettings = false }) { Text("Tamam") }
             }
+        )
+    }
 
-            // Unified Slide + Animation + S Pen Ink Canvas
-            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                AndroidView(
-                    factory = { ctx ->
-                        SlideStageView(ctx).also { view ->
-                            stageViewRef = view
-                            view.onZoomChanged = { z -> currentZoom = z }
-                        }
+    editingQuickColorSlot?.let { slotIdx ->
+        ColorPickerDialog(
+            initialColorArgb = quickColors[slotIdx],
+            onDismiss = { editingQuickColorSlot = null },
+            onColorSelected = { chosen ->
+                quickColors[slotIdx] = chosen
+                store.setQuickColors(quickColors.toList())
+                editingQuickColorSlot = null
+            }
+        )
+    }
+
+    lassoRecolorTarget?.let { (slideIdx, targetIds) ->
+        ColorPickerDialog(
+            initialColorArgb = penColor,
+            onDismiss = { lassoRecolorTarget = null },
+            onColorSelected = { chosen ->
+                pushUndoSnapshot()
+                strokesBySlide[slideIdx] = strokesBySlide[slideIdx].orEmpty().map { st ->
+                    if (st.id in targetIds) st.copy(colorArgb = chosen) else st
+                }
+                persistNow()
+                lassoRecolorTarget = null
+            }
+        )
+    }
+
+    slideIndexPendingDelete?.let { delIdx ->
+        AlertDialog(
+            onDismissRequest = { slideIndexPendingDelete = null },
+            title = { Text("Sayfayı Sil", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text("${delIdx + 1}. sayfayı silmek istediğinize emin misiniz? İsterseniz üst çubuktan Geri Al ile geri getirebilirsiniz.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deleteSlideAt(delIdx)
+                        slideIndexPendingDelete = null
                     },
-                    update = { view ->
-                        view.slide = currentSlide
-                        view.slideAspectRatio = presentation.aspectRatio
-                        view.bitmapCache = bitmapCache
-                        view.animationModeEnabled = animationModeEnabled
-                        view.completedStepCount = completedSteps
-                        view.activeStepIndex = activeStepIndex
-                        view.activeStepProgress = animProgress.value
-                        view.strokes = currentStrokes
-                        view.currentTool = currentTool
-                        view.currentColorArgb = activeColor
-                        view.penWidthRatio = penWidthRatio
-                        view.highlighterWidthRatio = highlighterWidthRatio
-                        view.stylusOnlyMode = stylusOnlyMode
-                        view.onStrokeCommitted = { newStroke ->
-                            updateCurrentSlideStrokes(currentStrokes + newStroke)
-                        }
-                        view.onStrokeErased = { erasedId ->
-                            val filtered = currentStrokes.filterNot { it.id == erasedId }
-                            if (filtered.size != currentStrokes.size) {
-                                updateCurrentSlideStrokes(filtered)
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                ) {
+                    Text("Sil", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { slideIndexPendingDelete = null }) {
+                    Text("İptal")
+                }
+            }
+        )
+    }
+
+    if (showAddPageDialog) {
+        PageTemplatePickerDialog(
+            dialogTitle = "Yeni Sayfa Şablonu",
+            askNoteTitle = false,
+            onDismiss = { showAddPageDialog = false },
+            onConfirm = { _, template, _ ->
+                showAddPageDialog = false
+                insertBlankPageAfterCurrent(template)
+            }
+        )
+    }
+}
+
+@Composable
+private fun PenStylePopupContent(
+    title: String,
+    palette: List<Int>,
+    selectedColor: Int,
+    onSelectColor: (Int) -> Unit,
+    onOpenFullColorPicker: () -> Unit,
+    widthValue: Float,
+    widthRange: ClosedFloatingPointRange<Float>,
+    onWidthChange: (Float) -> Unit,
+    opacityValue: Float? = null,
+    onOpacityChange: ((Float) -> Unit)? = null,
+    autoTextSize: Boolean? = null,
+    onAutoTextSizeChange: ((Boolean) -> Unit)? = null,
+    onClearSlide: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(290.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = TextPrimary)
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+        ) {
+            palette.forEach { c ->
+                val isSelected = selectedColor == c
+                Box(
+                    modifier = Modifier
+                        .size(if (isSelected) 28.dp else 24.dp)
+                        .clip(CircleShape)
+                        .background(Color(c))
+                        .border(
+                            width = if (isSelected) 2.5.dp else 1.dp,
+                            color = if (isSelected) AccentBlue else Color(0xFFCBD5E1),
+                            shape = CircleShape
+                        )
+                        .clickable { onSelectColor(c) }
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.sweepGradient(
+                            listOf(
+                                Color.Red, Color.Yellow, Color.Green,
+                                Color.Cyan, Color.Blue, Color.Magenta, Color.Red
+                            )
+                        )
+                    )
+                    .border(1.5.dp, Color.White, CircleShape)
+                    .clickable(onClick = onOpenFullColorPicker)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = "Özel Renk", tint = Color.White, modifier = Modifier.size(15.dp))
+            }
+        }
+
+        val widthDisplay = (widthValue * 1000f).toInt()
+        val isAutoActive = autoTextSize == true
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Kalınlık", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(54.dp))
+            Slider(
+                value = widthValue,
+                onValueChange = onWidthChange,
+                valueRange = widthRange,
+                enabled = !isAutoActive,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(6.dp))
+            Surface(color = AccentBlueSoft, shape = RoundedCornerShape(8.dp)) {
+                Text(
+                    if (isAutoActive) "Oto" else "$widthDisplay",
+                    color = AccentBlue,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                 )
             }
         }
 
-        // ─── BOTTOM SLIDE & ANIMATION PLAYBACK BAR ──────────────────────
-        Surface(
-            color = Color(0xFF111827),
-            tonalElevation = 4.dp,
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        if (autoTextSize != null && onAutoTextSizeChange != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                modifier = Modifier.fillMaxWidth()
             ) {
-                // Prev button
-                FilledTonalButton(
-                    onClick = { playPrevAnimationOrSlide() },
-                    enabled = currentSlideIndex > 0 || (animationModeEnabled && completedSteps > 0),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Önceki", modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Geri", fontSize = 13.sp)
-                }
+                Text("Yazı boyutuna uydur", color = TextPrimary, fontSize = 12.sp)
+                Switch(
+                    checked = autoTextSize,
+                    onCheckedChange = onAutoTextSizeChange
+                )
+            }
+        }
 
-                // Center status: Slide count + Animation controls
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+        if (opacityValue != null && onOpacityChange != null) {
+            val pct = (opacityValue * 100f).toInt()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Opaklık", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(54.dp))
+                Slider(
+                    value = opacityValue,
+                    onValueChange = onOpacityChange,
+                    valueRange = 0.15f..0.85f,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(6.dp))
+                Surface(color = Color(0xFFFEF9C3), shape = RoundedCornerShape(8.dp)) {
                     Text(
-                        "Slayt ${currentSlideIndex + 1} / ${presentation.slides.size}",
-                        color = Color.White,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp
+                        "%$pct",
+                        color = Color(0xFFA16207),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
                     )
-
-                    if (totalAnimSteps > 0) {
-                        FilterChip(
-                            selected = animationModeEnabled,
-                            onClick = {
-                                animationModeEnabled = !animationModeEnabled
-                                completedSteps = 0
-                                activeStepIndex = -1
-                            },
-                            label = {
-                                Text(
-                                    if (animationModeEnabled) "Animasyon $completedSteps/$totalAnimSteps" else "Tümü Açık",
-                                    fontSize = 11.sp
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    if (animationModeEnabled) Icons.Default.PlayArrow else Icons.Default.Visibility,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            }
-                        )
-
-                        if (animationModeEnabled && completedSteps > 0) {
-                            IconButton(
-                                onClick = {
-                                    completedSteps = 0
-                                    activeStepIndex = -1
-                                },
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Replay,
-                                    contentDescription = "Animasyonu başa sar",
-                                    tint = Color(0xFFFBBF24),
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Next button (advances animation step first, then next slide)
-                Button(
-                    onClick = { playNextAnimationOrSlide() },
-                    enabled = (animationModeEnabled && completedSteps < totalAnimSteps) ||
-                        currentSlideIndex < presentation.slides.lastIndex,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-                ) {
-                    Text(
-                        if (animationModeEnabled && completedSteps < totalAnimSteps) "Animasyon" else "İleri",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Sonraki", modifier = Modifier.size(18.dp))
                 }
             }
+        }
+
+        HorizontalDivider(color = Hairline)
+        TextButton(
+            onClick = onClearSlide,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color(0xFFDC2626))
+            Spacer(Modifier.width(6.dp))
+            Text("Slayttaki Çizimleri Temizle", color = Color(0xFFDC2626), fontSize = 12.sp)
         }
     }
 }
@@ -971,22 +2502,23 @@ private fun ToolButton(
     icon: ImageVector,
     label: String,
     selected: Boolean,
-    tint: Color,
+    iconTint: Color,
     onClick: () -> Unit
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) Color(0xFF1E3A5F) else Color.Transparent)
+            .background(if (selected) AccentBlueSoft else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp)
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = label, tint = iconTint, modifier = Modifier.size(20.dp))
         Text(
             label,
             fontSize = 10.sp,
-            color = if (selected) Color.White else Color(0xFF94A3B8)
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) AccentBlue else TextSecondary
         )
     }
 }
@@ -1000,5 +2532,5 @@ private fun resolveDisplayName(context: Context, uri: Uri): String {
             }
         }
     }
-    return uri.lastPathSegment?.substringAfterLast('/') ?: "Sunum.pptx"
+    return uri.lastPathSegment?.substringAfterLast('/') ?: "Belge.pptx"
 }

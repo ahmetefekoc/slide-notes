@@ -77,56 +77,93 @@ object PptBinaryParser {
                 ?: texts.firstOrNull()?.text?.lineSequence()?.firstOrNull()?.trim()
                 ?: "Slayt ${index + 1}"
 
-            var currentY = 0.07f
-            texts.forEachIndexed { tIdx, block ->
-                val isTitle = block.type == 0 || block.type == 6 || (tIdx == 0 && block.text.length < 90)
-                val fontPt = if (isTitle) 28f else 17f
+            val imgKey = "ppt_media/image_${index + 1}"
+            val matchedMediaKey = mediaMap.keys.firstOrNull { it.startsWith(imgKey) }
+            val hasImage = matchedMediaKey != null
+
+            // Separate title block from body blocks so text NEVER overlaps
+            val titleBlock = texts.firstOrNull { it.type == 0 || it.type == 6 } ?: texts.firstOrNull()
+            val bodyBlocks = texts.filter { it !== titleBlock }
+
+            val titleText = titleBlock?.text?.replace('\r', ' ')?.replace('\n', ' ')?.trim().orEmpty()
+            var bodyTop = 0.07f
+            if (titleText.isNotEmpty()) {
+                elements.add(
+                    SlideElement.Shape(
+                        id = "ppt_${index}_title",
+                        left = 0.06f,
+                        top = 0.05f,
+                        width = 0.88f,
+                        height = 0.16f,
+                        geometry = ShapeGeometry.RECT,
+                        fill = FillStyle.None,
+                        text = RichText(
+                            paragraphs = listOf(
+                                TextParagraph(
+                                    runs = listOf(
+                                        TextRun(
+                                            text = titleText,
+                                            fontSizePt = 26f,
+                                            color = 0xFF1E293B.toInt(),
+                                            bold = true
+                                        )
+                                    ),
+                                    alignment = TextAlign.LEFT
+                                )
+                            ),
+                            verticalAlign = VerticalAlign.MIDDLE
+                        ),
+                        placeholderType = "title"
+                    )
+                )
+                bodyTop = 0.23f
+            }
+
+            // Combine all body paragraphs into a single flowing text container (auto-fitted, zero overlap!)
+            val allBodyParagraphs = mutableListOf<TextParagraph>()
+            for (block in bodyBlocks) {
                 val lines = block.text.split('\r', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-                if (lines.isNotEmpty()) {
-                    val estimatedH = if (isTitle) 0.14f else (lines.size * 0.068f).coerceIn(0.12f, 0.72f)
-                    val paragraphs = lines.map { line ->
+                for (line in lines) {
+                    allBodyParagraphs.add(
                         TextParagraph(
                             runs = listOf(
                                 TextRun(
                                     text = line,
-                                    fontSizePt = fontPt,
-                                    color = if (isTitle) 0xFF1A3A6B.toInt() else ColorUtil.DARK_TEXT,
-                                    bold = isTitle
+                                    fontSizePt = 15f,
+                                    color = ColorUtil.DARK_TEXT
                                 )
                             ),
-                            alignment = if (isTitle) TextAlign.LEFT else TextAlign.LEFT,
-                            bullet = if (!isTitle && lines.size > 1) "•" else null
-                        )
-                    }
-                    elements.add(
-                        SlideElement.Shape(
-                            id = "ppt_${index}_txt_$tIdx",
-                            left = 0.06f,
-                            top = currentY.coerceAtMost(0.82f),
-                            width = 0.88f,
-                            height = estimatedH.coerceAtMost(0.92f - currentY.coerceAtMost(0.82f)),
-                            geometry = ShapeGeometry.RECT,
-                            fill = FillStyle.None,
-                            text = RichText(paragraphs = paragraphs),
-                            placeholderType = if (isTitle) "title" else "body"
+                            alignment = TextAlign.LEFT,
+                            bullet = if (lines.size > 1 || bodyBlocks.size > 1) "•" else null,
+                            spaceAfterPt = 4f
                         )
                     )
-                    currentY += estimatedH + 0.03f
                 }
             }
+            if (allBodyParagraphs.isNotEmpty()) {
+                elements.add(
+                    SlideElement.Shape(
+                        id = "ppt_${index}_body",
+                        left = 0.06f,
+                        top = bodyTop,
+                        width = if (hasImage) 0.52f else 0.88f,
+                        height = (0.93f - bodyTop).coerceAtLeast(0.25f),
+                        geometry = ShapeGeometry.RECT,
+                        fill = FillStyle.None,
+                        text = RichText(paragraphs = allBodyParagraphs),
+                        placeholderType = "body"
+                    )
+                )
+            }
 
-            // Attach an extracted image if available for this slide index
-            val imgKey = "ppt_media/image_${index + 1}"
-            val matchedMediaKey = mediaMap.keys.firstOrNull { it.startsWith(imgKey) }
             if (matchedMediaKey != null) {
-                val imgTop = currentY.coerceIn(0.22f, 0.50f)
                 elements.add(
                     SlideElement.Image(
                         id = "ppt_${index}_img",
-                        left = 0.56f,
-                        top = imgTop,
-                        width = 0.38f,
-                        height = (0.90f - imgTop).coerceAtLeast(0.28f),
+                        left = if (allBodyParagraphs.isNotEmpty()) 0.61f else 0.15f,
+                        top = bodyTop,
+                        width = if (allBodyParagraphs.isNotEmpty()) 0.34f else 0.70f,
+                        height = (0.92f - bodyTop).coerceAtLeast(0.30f),
                         mediaPath = matchedMediaKey
                     )
                 )
@@ -147,6 +184,7 @@ object PptBinaryParser {
             format = PresentationFormat.PPT,
             slideWidthPx = 960f,
             slideHeightPx = 720f, // Classic 4:3 for legacy PPT
+            slideWidthPt = 720f,
             slides = if (slides.isEmpty()) {
                 listOf(
                     Slide(

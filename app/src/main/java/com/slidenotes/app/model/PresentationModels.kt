@@ -10,8 +10,12 @@ data class Presentation(
     val format: PresentationFormat,
     val slideWidthPx: Float = 960f,
     val slideHeightPx: Float = 540f,
+    /** Exact slide width in typographic points (e.g. 960pt for 16:9, 720pt for 4:3) */
+    val slideWidthPt: Float = 960f,
     val slides: List<Slide>,
-    val media: Map<String, ByteArray> = emptyMap()
+    val media: Map<String, ByteArray> = emptyMap(),
+    /** Optional local cached PDF path for on-demand PdfRenderer page rendering */
+    val pdfCachePath: String? = null
 ) {
     val aspectRatio: Float
         get() = if (slideHeightPx > 0f) slideWidthPx / slideHeightPx else 16f / 9f
@@ -19,13 +23,16 @@ data class Presentation(
 
 enum class PresentationFormat {
     PPTX,
-    PPT
+    PPT,
+    PDF,
+    NOTE
 }
 
 data class Slide(
     val index: Int,
     val title: String = "",
     val background: SlideBackground = SlideBackground.Solid(ColorUtil.WHITE),
+    val pageTemplate: PageTemplate = PageTemplate.BLANK,
     val elements: List<SlideElement> = emptyList(),
     val animationSteps: List<AnimationStep> = emptyList(),
     val transition: SlideTransition = SlideTransition.None,
@@ -171,9 +178,12 @@ data class RichText(
     val paragraphs: List<TextParagraph>,
     val verticalAlign: VerticalAlign = VerticalAlign.TOP,
     val paddingLeftRatio: Float = 0.008f,
-    val paddingTopRatio: Float = 0.006f,
+    val paddingTopRatio: Float = 0.005f,
     val paddingRightRatio: Float = 0.008f,
-    val paddingBottomRatio: Float = 0.006f
+    val paddingBottomRatio: Float = 0.005f,
+    /** OOXML normAutofit fontScale (e.g. 0.8f = 80%) */
+    val fontScale: Float = 1f,
+    val wrapText: Boolean = true
 )
 
 data class TextParagraph(
