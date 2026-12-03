@@ -121,8 +121,99 @@ class SlideStageView(context: Context) : View(context) {
     var onSelectedImageChanged: ((String?) -> Unit)? = null
     var onRequestLassoRecolor: ((selectedStrokeIds: Set<String>) -> Unit)? = null
     var onZoomChanged: ((Float) -> Unit)? = null
-    var onExternalPinchDelta: ((scaleFactor: Float, panDxPx: Float) -> Unit)? = null
+    var onExternalZoomPan: ((scaleFactor: Float, panDxPx: Float, panDyPx: Float, focusWinX: Float, focusWinY: Float) -> Unit)? = null
+    var onExternalScrollDelta: ((dxPx: Float, dyPx: Float) -> Unit)? = null
+    var onExternalFling: ((velocityYPxPerSec: Float) -> Unit)? = null
     var onStylusHoverActiveChanged: ((Boolean) -> Unit)? = null
+    var onTextLongPressed: ((hitText: String, allSlideText: String) -> Unit)? = null
+
+    // Long-press text selection state
+    private var longPressPending = false
+    private var longPressTriggered = false
+    private var longPressHitText: String? = null
+    private var longPressAllText: String? = null
+    private val longPressRunnable = Runnable {
+        if (longPressPending) {
+            longPressPending = false
+            val hit = longPressHitText
+            val all = longPressAllText
+            if (!hit.isNullOrBlank()) {
+                longPressTriggered = true
+                cancelActiveDrawing()
+                isExternalScrollPending = false
+                isExternalScrolling = false
+                isPanningGesture = false
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                onTextLongPressed?.invoke(hit, all ?: hit)
+            }
+        }
+    }
+
+    private fun cancelTextLongPress() {
+        if (longPressPending) {
+            longPressPending = false
+            removeCallbacks(longPressRunnable)
+        }
+    }
+
+    private fun scheduleLongPressIfTextAt(nx: Float, ny: Float) {
+        cancelTextLongPress()
+        longPressTriggered = false
+        val found = findTextAt(nx, ny) ?: return
+        longPressHitText = found.first
+        longPressAllText = found.second
+        longPressPending = true
+        postDelayed(longPressRunnable, 480L)
+    }
+
+    private fun extractElementText(el: SlideElement): String = when (el) {
+        is SlideElement.Shape -> el.text?.paragraphs
+            ?.map { p -> p.runs.joinToString("") { it.text }.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.joinToString("\n")
+            .orEmpty()
+        is SlideElement.Table -> el.rows
+            .map { row ->
+                row.cells.map { cell ->
+                    cell.text.paragraphs
+                        .map { p -> p.runs.joinToString("") { it.text }.trim() }
+                        .filter { it.isNotEmpty() }
+                        .joinToString(" ")
+                }.filter { it.isNotEmpty() }.joinToString(" | ")
+            }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+        else -> ""
+    }
+
+    private fun findTextAt(nx: Float, ny: Float): Pair<String, String>? {
+        val s = slide ?: return null
+        val textElements = s.elements.mapNotNull { el ->
+            val txt = extractElementText(el)
+            if (txt.isNotBlank()) el to txt else null
+        }
+        if (textElements.isEmpty()) return null
+        val allText = textElements.joinToString("\n\n") { it.second }
+        val pad = 0.015f
+        // First try exact bounding box (reverse z-order = topmost first)
+        val exact = textElements.lastOrNull { (el, _) ->
+            nx in (el.left - pad)..(el.left + el.width + pad) &&
+                ny in (el.top - pad)..(el.top + el.height + pad)
+        }
+        if (exact != null) return exact.second to allText
+        // Second try expanded downward box for spAutoFit / noAutofit textboxes that expand below XML height
+        val expanded = textElements.lastOrNull { (el, _) ->
+            val expH = maxOf(el.height, 0.35f)
+            nx in (el.left - pad)..(el.left + el.width + pad) &&
+                ny in (el.top - pad)..(el.top + expH + pad)
+        }
+        return expanded?.let { it.second to allText }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        cancelTextLongPress()
+    }
 
     // Hardware S Pen hover / proximity palm rejection state
     var externalStylusHovering: Boolean = false
@@ -137,10 +228,22 @@ class SlideStageView(context: Context) : View(context) {
     private val baseSlideRect = RectF()
     private val zoomedSlideRect = RectF()
 
-    // Two-finger pan tracking
+    // Two-finger pan tracking & external Vertical Scroll tracking
     private var isTwoFingerPanning = false
     private var lastTwoFingerX = 0f
     private var lastTwoFingerY = 0f
+    private var lastTwoFingerSpan = 0f
+    private var lastTwoFingerWinX = 0f
+    private var lastTwoFingerWinY = 0f
+    private val windowLocBuf = IntArray(2)
+    private var isExternalScrollPending = false
+    private var isExternalScrolling = false
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var lastExternalRawX = 0f
+    private var lastExternalRawY = 0f
+    private var lastExternalMoveTimeMs = 0L
+    private var externalVelocityY = 0f
 
     // Interactive user image drag / resize state
     private enum class ImageDragMode { NONE, MOVE, RESIZE_PROPORTIONAL, RESIZE_FREE_X, RESIZE_FREE_Y, RESIZE_FREE_XY }
@@ -298,10 +401,7 @@ class SlideStageView(context: Context) : View(context) {
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                if (useExternalZoom) {
-                    onExternalPinchDelta?.invoke(detector.scaleFactor, 0f)
-                    return true
-                }
+                if (useExternalZoom) return true
                 val prev = zoomScale
                 zoomScale = (zoomScale * detector.scaleFactor).coerceIn(1f, 5f)
                 val factor = zoomScale / prev
@@ -435,13 +535,25 @@ class SlideStageView(context: Context) : View(context) {
             lastStylusActivityMs = System.currentTimeMillis()
             parent?.requestDisallowInterceptTouchEvent(true)
             onStylusHoverActiveChanged?.invoke(true)
+            isExternalScrollPending = false
+            isExternalScrolling = false
+            isTwoFingerPanning = false
         } else {
+            // ALWAYS keep parent LazyColumn from stealing/cancelling this touch stream!
+            // If Compose's PointerInteropFilter sees ACTION_CANCEL or return false on ACTION_DOWN,
+            // it enters NotDispatching and drops the incoming 1st S Pen stroke while palm is down!
+            if (allowParentScrollOnFinger || useExternalZoom) {
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
             val touchMajor = event.getTouchMajor(ptrIdx)
             val isLargePalm = stylusOnlyMode && touchMajor > 42f * resources.displayMetrics.density
             if (isPalmShieldActive() || isLargePalm) {
                 // S Pen hover dot is visible or a broad palm is resting -> silently absorb palm
                 // and keep this touch stream alive so an incoming S Pen pointer draws on stroke 1!
                 parent?.requestDisallowInterceptTouchEvent(true)
+                isExternalScrollPending = false
+                isExternalScrolling = false
+                isTwoFingerPanning = false
                 return true
             }
         }
@@ -453,12 +565,59 @@ class SlideStageView(context: Context) : View(context) {
         // Multi-touch: Simultaneous 2-finger pinch-zoom AND 2-finger pan! (Only when NO S Pen is hovering/touching!)
         if (!isStylus) {
             if (useExternalZoom) {
-                // In Vertical Scroll mode, parent BoxWithConstraints handles 2-finger focal-point zoom & pan
+                // In Vertical Scroll mode, handle 2-finger focal-point zoom & pan right here (NEVER return false!)
                 if (event.pointerCount >= 2) {
+                    cancelTextLongPress()
                     cancelActiveDrawing()
                     imageDragMode = ImageDragMode.NONE
                     isPanningGesture = false
-                    return false
+                    isExternalScrollPending = false
+                    isExternalScrolling = false
+
+                    getLocationInWindow(windowLocBuf)
+                    val x0 = event.getX(0) + windowLocBuf[0]
+                    val y0 = event.getY(0) + windowLocBuf[1]
+                    val x1 = event.getX(1) + windowLocBuf[0]
+                    val y1 = event.getY(1) + windowLocBuf[1]
+                    val midX = (x0 + x1) * 0.5f
+                    val midY = (y0 + y1) * 0.5f
+                    val span = hypot(x1 - x0, y1 - y0)
+
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_POINTER_DOWN -> {
+                            isTwoFingerPanning = true
+                            lastTwoFingerSpan = span
+                            lastTwoFingerWinX = midX
+                            lastTwoFingerWinY = midY
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (isTwoFingerPanning) {
+                                val sf = if (lastTwoFingerSpan > 16f && span > 16f) {
+                                    (span / lastTwoFingerSpan).coerceIn(0.8f, 1.25f)
+                                } else 1f
+                                val dx = midX - lastTwoFingerWinX
+                                val dy = midY - lastTwoFingerWinY
+                                if (abs(sf - 1f) > 0.002f || abs(dx) > 0.5f || abs(dy) > 0.5f) {
+                                    onExternalZoomPan?.invoke(sf, dx, dy, midX, midY)
+                                }
+                            }
+                            lastTwoFingerSpan = span
+                            lastTwoFingerWinX = midX
+                            lastTwoFingerWinY = midY
+                            isTwoFingerPanning = true
+                        }
+                        MotionEvent.ACTION_POINTER_UP -> {
+                            isTwoFingerPanning = false
+                            lastTwoFingerSpan = 0f
+                        }
+                    }
+                    return true
+                } else if (isTwoFingerPanning) {
+                    if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        isTwoFingerPanning = false
+                        lastTwoFingerSpan = 0f
+                    }
+                    return true
                 }
             } else {
                 if (event.pointerCount >= 2) {
@@ -466,6 +625,7 @@ class SlideStageView(context: Context) : View(context) {
                 }
                 scaleDetector.onTouchEvent(event)
                 if (event.pointerCount >= 2) {
+                    cancelTextLongPress()
                     cancelActiveDrawing()
                     imageDragMode = ImageDragMode.NONE
                     isPanningGesture = false
@@ -536,6 +696,9 @@ class SlideStageView(context: Context) : View(context) {
                 downScreenY = eventY
                 downTimeMs = System.currentTimeMillis()
                 val (nx, ny) = screenToNormalized(eventX, eventY)
+                if (selectedImageId == null && lassoBoundsNorm == null) {
+                    scheduleLongPressIfTextAt(nx, ny)
+                }
 
                 // 1. Check if interacting with a currently selected UserImageOverlay (delete / lock / resize / move)
                 val selId = selectedImageId
@@ -674,10 +837,18 @@ class SlideStageView(context: Context) : View(context) {
                         clearLassoSelection()
                     }
 
-                    // If stylusOnlyMode is ON and a finger touches in SELECT mode on vertical scroll, let parent scroll!
+                    // If stylusOnlyMode is ON and a finger touches in SELECT mode on vertical scroll, drive smooth external scroll!
                     if (!isStylus && stylusOnlyMode && allowParentScrollOnFinger && zoomScale <= 1.02f) {
-                        parent?.requestDisallowInterceptTouchEvent(false)
-                        return false
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        isExternalScrollPending = true
+                        isExternalScrolling = false
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        lastExternalRawX = event.rawX
+                        lastExternalRawY = event.rawY
+                        lastExternalMoveTimeMs = System.currentTimeMillis()
+                        externalVelocityY = 0f
+                        return true
                     }
 
                     // Start drawing a Lasso loop (if user just taps without dragging, ACTION_UP handles Tape/Image tap!)
@@ -720,8 +891,16 @@ class SlideStageView(context: Context) : View(context) {
                     }
                 }
                 if (allowParentScrollOnFinger && zoomScale <= 1.02f) {
-                    parent?.requestDisallowInterceptTouchEvent(false)
-                    return false
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    isExternalScrollPending = true
+                    isExternalScrolling = false
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    lastExternalRawX = event.rawX
+                    lastExternalRawY = event.rawY
+                    lastExternalMoveTimeMs = System.currentTimeMillis()
+                    externalVelocityY = 0f
+                    return true
                 }
                 isPanningGesture = true
                 lastPanX = eventX
@@ -730,6 +909,10 @@ class SlideStageView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (longPressTriggered) return true
+                if (longPressPending && hypot(eventX - downScreenX, eventY - downScreenY) > 12f * resources.displayMetrics.density) {
+                    cancelTextLongPress()
+                }
                 if (lassoMode != LassoMode.NONE) {
                     val (nx, ny) = screenToNormalized(eventX, eventY)
                     val cx = nx.coerceIn(0f, 1f)
@@ -876,6 +1059,32 @@ class SlideStageView(context: Context) : View(context) {
                     handleDrawPoint(tool, nx, ny, p)
                     invalidate()
                     return true
+                } else if (isExternalScrollPending || isExternalScrolling) {
+                    val rawX = event.rawX
+                    val rawY = event.rawY
+                    val now = System.currentTimeMillis()
+                    if (!isExternalScrolling) {
+                        val moved = hypot(rawX - downRawX, rawY - downRawY)
+                        if (moved > 8f * resources.displayMetrics.density) {
+                            isExternalScrolling = true
+                            lastExternalRawX = rawX
+                            lastExternalRawY = rawY
+                            lastExternalMoveTimeMs = now
+                        }
+                        return true
+                    }
+                    val dx = rawX - lastExternalRawX
+                    val dy = rawY - lastExternalRawY
+                    val dtSec = ((now - lastExternalMoveTimeMs).coerceAtLeast(1L)) / 1000f
+                    if (dtSec < 0.15f) {
+                        val instVy = dy / dtSec
+                        externalVelocityY = externalVelocityY * 0.55f + instVy * 0.45f
+                    }
+                    lastExternalRawX = rawX
+                    lastExternalRawY = rawY
+                    lastExternalMoveTimeMs = now
+                    onExternalScrollDelta?.invoke(dx, dy)
+                    return true
                 } else if (isPanningGesture && zoomScale > 1.01f) {
                     panX += eventX - lastPanX
                     panY += eventY - lastPanY
@@ -888,6 +1097,11 @@ class SlideStageView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                cancelTextLongPress()
+                if (longPressTriggered) {
+                    longPressTriggered = false
+                    return true
+                }
                 if (lassoMode != LassoMode.NONE) {
                     when (lassoMode) {
                         LassoMode.DRAWING_LOOP -> {
@@ -1010,13 +1224,43 @@ class SlideStageView(context: Context) : View(context) {
                     invalidate()
                     return true
                 }
+                if (isExternalScrollPending || isExternalScrolling) {
+                    val wasScrolling = isExternalScrolling
+                    val flingVy = externalVelocityY
+                    isExternalScrollPending = false
+                    isExternalScrolling = false
+                    externalVelocityY = 0f
+                    if (wasScrolling) {
+                        if (effectiveAction == MotionEvent.ACTION_UP && abs(flingVy) > 180f) {
+                            onExternalFling?.invoke(-flingVy)
+                        }
+                    } else if (effectiveAction == MotionEvent.ACTION_UP) {
+                        val movedPx = hypot(eventX - downScreenX, eventY - downScreenY)
+                        val elapsedMs = System.currentTimeMillis() - downTimeMs
+                        if (movedPx < 12f * resources.displayMetrics.density && elapsedMs < 300L) {
+                            val (nx, ny) = screenToNormalized(eventX, eventY)
+                            val tappedTape = findTapeAt(nx, ny)
+                            if (tappedTape != null) {
+                                onTapeToggled?.invoke(tappedTape.id)
+                            } else {
+                                val tappedImg = userImages.lastOrNull { img ->
+                                    !img.locked && nx in img.left..(img.left + img.width) && ny in img.top..(img.top + img.height)
+                                }
+                                if (tappedImg != null) {
+                                    onSelectedImageChanged?.invoke(tappedImg.id)
+                                }
+                            }
+                        }
+                    }
+                    return true
+                }
                 isPanningGesture = false
                 laserActiveTip = null
                 eraserCursorNorm = null
                 return true
             }
         }
-        return super.onTouchEvent(event)
+        return true
     }
 
     private fun cancelActiveDrawing() {

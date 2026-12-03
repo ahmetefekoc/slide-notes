@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,10 +42,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.slidenotes.app.model.LibrarySortField
 import com.slidenotes.app.model.NoteFolder
 import com.slidenotes.app.model.PageOrientation
 import com.slidenotes.app.model.PageTemplate
 import com.slidenotes.app.model.RecentDocument
+import java.text.Collator
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private val FOLDER_PRESET_COLORS = listOf(
@@ -90,11 +94,20 @@ fun HomeLibraryScreen(
     onMoveToTrash: (RecentDocument) -> Unit,
     onRestoreFromTrash: (RecentDocument) -> Unit,
     onPermanentDelete: (RecentDocument) -> Unit,
-    onEmptyTrash: () -> Unit
+    onEmptyTrash: () -> Unit,
+    sortField: LibrarySortField = LibrarySortField.DATE_MODIFIED,
+    sortAscending: Boolean = false,
+    customFolderOrder: List<String> = emptyList(),
+    customDocOrder: List<String> = emptyList(),
+    onChangeSort: (LibrarySortField, Boolean) -> Unit = { _, _ -> },
+    onUpdateCustomFolderOrder: (List<String>) -> Unit = {},
+    onUpdateCustomDocOrder: (List<String>) -> Unit = {}
 ) {
     val palette = LocalUiPalette.current
     var showTrashView by remember { mutableStateOf(false) }
     var isSelectionMode by remember { mutableStateOf(false) }
+    var isReorderMode by remember { mutableStateOf(false) }
+    var showSortDialog by remember { mutableStateOf(false) }
     val selectedDocIds = remember { mutableStateListOf<String>() }
     var showBatchMoveDialog by remember { mutableStateOf(false) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
@@ -127,13 +140,80 @@ fun HomeLibraryScreen(
         chain
     }
 
-    val childFolders = remember(folders, selectedFolderId) {
-        folders.filter { it.parentFolderId == selectedFolderId }
+    val trCollator = remember { Collator.getInstance(Locale("tr", "TR")) }
+
+    val childFolders = remember(folders, selectedFolderId, sortField, sortAscending, customFolderOrder) {
+        val raw = folders.filter { it.parentFolderId == selectedFolderId }
+        when (sortField) {
+            LibrarySortField.DATE_MODIFIED ->
+                if (sortAscending) raw.sortedBy { it.createdAtEpochMs } else raw.sortedByDescending { it.createdAtEpochMs }
+            LibrarySortField.TITLE, LibrarySortField.FORMAT -> {
+                val sorted = raw.sortedWith { a, b -> trCollator.compare(a.name, b.name) }
+                if (sortAscending) sorted else sorted.reversed()
+            }
+            LibrarySortField.CUSTOM -> {
+                val idxMap = customFolderOrder.withIndex().associate { it.value to it.index }
+                raw.sortedWith(compareBy<NoteFolder> { idxMap[it.id] ?: Int.MAX_VALUE }.thenBy { it.createdAtEpochMs })
+            }
+        }
     }
 
-    val visibleDocs = remember(activeDocs, selectedFolderId) {
-        if (selectedFolderId == null) activeDocs.filter { it.folderId == null }
+    val visibleDocs = remember(activeDocs, selectedFolderId, sortField, sortAscending, customDocOrder) {
+        val raw = if (selectedFolderId == null) activeDocs.filter { it.folderId == null }
         else activeDocs.filter { it.folderId == selectedFolderId }
+        when (sortField) {
+            LibrarySortField.DATE_MODIFIED ->
+                if (sortAscending) raw.sortedBy { it.lastOpenedEpochMs } else raw.sortedByDescending { it.lastOpenedEpochMs }
+            LibrarySortField.TITLE -> {
+                val sorted = raw.sortedWith { a, b -> trCollator.compare(a.title, b.title) }
+                if (sortAscending) sorted else sorted.reversed()
+            }
+            LibrarySortField.FORMAT -> {
+                val sorted = raw.sortedWith { a, b ->
+                    val fc = a.format.compareTo(b.format)
+                    if (fc != 0) fc else trCollator.compare(a.title, b.title)
+                }
+                if (sortAscending) sorted else sorted.reversed()
+            }
+            LibrarySortField.CUSTOM -> {
+                val idxMap = customDocOrder.withIndex().associate { it.value to it.index }
+                raw.sortedWith(compareBy<RecentDocument> { idxMap[it.documentId] ?: Int.MAX_VALUE }.thenByDescending { it.lastOpenedEpochMs })
+            }
+        }
+    }
+
+    fun moveFolderOrder(folderId: String, delta: Int) {
+        val curIds = childFolders.map { it.id }.toMutableList()
+        val idx = curIds.indexOf(folderId)
+        val target = idx + delta
+        if (idx >= 0 && target in curIds.indices) {
+            val tmp = curIds[idx]
+            curIds[idx] = curIds[target]
+            curIds[target] = tmp
+            val merged = customFolderOrder.filterNot { it in curIds }.toMutableList()
+            merged.addAll(0, curIds)
+            if (sortField != LibrarySortField.CUSTOM) {
+                onChangeSort(LibrarySortField.CUSTOM, true)
+            }
+            onUpdateCustomFolderOrder(merged)
+        }
+    }
+
+    fun moveDocOrder(docId: String, delta: Int) {
+        val curIds = visibleDocs.map { it.documentId }.toMutableList()
+        val idx = curIds.indexOf(docId)
+        val target = idx + delta
+        if (idx >= 0 && target in curIds.indices) {
+            val tmp = curIds[idx]
+            curIds[idx] = curIds[target]
+            curIds[target] = tmp
+            val merged = customDocOrder.filterNot { it in curIds }.toMutableList()
+            merged.addAll(0, curIds)
+            if (sortField != LibrarySortField.CUSTOM) {
+                onChangeSort(LibrarySortField.CUSTOM, true)
+            }
+            onUpdateCustomDocOrder(merged)
+        }
     }
 
     fun updateHoverTarget(rootPos: Offset) {
@@ -165,6 +245,11 @@ fun HomeLibraryScreen(
                 TopAppBar(
                     navigationIcon = {
                         when {
+                            isReorderMode -> {
+                                IconButton(onClick = { isReorderMode = false }) {
+                                    Icon(Icons.Default.Check, contentDescription = "Sıralamayı Bitir", tint = palette.accentBlue)
+                                }
+                            }
                             isSelectionMode -> {
                                 IconButton(onClick = {
                                     isSelectionMode = false
@@ -189,6 +274,7 @@ fun HomeLibraryScreen(
                         Column {
                             Text(
                                 text = when {
+                                    isReorderMode -> "Özel Sıralama"
                                     isSelectionMode -> "${selectedDocIds.size} seçildi"
                                     showTrashView -> "Çöp Kutusu"
                                     activeFolder != null -> activeFolder.name
@@ -203,6 +289,7 @@ fun HomeLibraryScreen(
                             if (!isSelectionMode) {
                                 Text(
                                     text = when {
+                                        isReorderMode -> "Oklarla klasör ve belgelerin sırasını değiştirin"
                                         showTrashView -> "${trashedDocs.size} silinmiş belge"
                                         activeFolder != null -> "${childFolders.size} klasör • ${visibleDocs.size} belge"
                                         else -> "PPTX • PPT • PDF • Not Defteri"
@@ -214,7 +301,16 @@ fun HomeLibraryScreen(
                         }
                     },
                     actions = {
-                        if (isSelectionMode) {
+                        if (isReorderMode) {
+                            FilledTonalButton(
+                                onClick = { isReorderMode = false },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.padding(end = 8.dp)
+                            ) {
+                                Text("Bitti", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else if (isSelectionMode) {
                             IconButton(onClick = {
                                 if (selectedDocIds.size == visibleDocs.size) {
                                     selectedDocIds.clear()
@@ -290,6 +386,13 @@ fun HomeLibraryScreen(
                             }
                             IconButton(onClick = { showCreateFolderDialog = true }) {
                                 Icon(Icons.Default.CreateNewFolder, contentDescription = "Klasör Oluştur", tint = palette.textSecondary)
+                            }
+                            IconButton(onClick = { showSortDialog = true }) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Sort,
+                                    contentDescription = "Sırala",
+                                    tint = if (sortField == LibrarySortField.CUSTOM) palette.accentBlue else palette.textSecondary
+                                )
                             }
                             IconButton(onClick = onToggleGridView) {
                                 Icon(
@@ -592,43 +695,60 @@ fun HomeLibraryScreen(
                                             tint = Color(folder.colorArgb),
                                             modifier = Modifier.size(28.dp)
                                         )
-                                        Box {
-                                            IconButton(
-                                                onClick = { menuExpanded = true },
-                                                modifier = Modifier.size(24.dp)
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.MoreVert,
-                                                    contentDescription = "Klasör seçenekleri",
-                                                    tint = palette.textSecondary,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                                        if (isReorderMode) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                IconButton(
+                                                    onClick = { moveFolderOrder(folder.id, -1) },
+                                                    modifier = Modifier.size(26.dp)
+                                                ) {
+                                                    Icon(Icons.Default.ChevronLeft, contentDescription = "Sola al", tint = palette.accentBlue, modifier = Modifier.size(18.dp))
+                                                }
+                                                IconButton(
+                                                    onClick = { moveFolderOrder(folder.id, 1) },
+                                                    modifier = Modifier.size(26.dp)
+                                                ) {
+                                                    Icon(Icons.Default.ChevronRight, contentDescription = "Sağa al", tint = palette.accentBlue, modifier = Modifier.size(18.dp))
+                                                }
                                             }
-                                            DropdownMenu(
-                                                expanded = menuExpanded,
-                                                onDismissRequest = { menuExpanded = false }
-                                            ) {
-                                                DropdownMenuItem(
-                                                    text = { Text("Yeniden Adlandır") },
-                                                    onClick = {
-                                                        menuExpanded = false
-                                                        folderToRename = folder
-                                                    }
-                                                )
-                                                DropdownMenuItem(
-                                                    text = { Text("Rengi Değiştir") },
-                                                    onClick = {
-                                                        menuExpanded = false
-                                                        folderToRecolor = folder
-                                                    }
-                                                )
-                                                DropdownMenuItem(
-                                                    text = { Text("Klasörü Sil", color = Color(0xFFDC2626)) },
-                                                    onClick = {
-                                                        menuExpanded = false
-                                                        onDeleteFolder(folder.id)
-                                                    }
-                                                )
+                                        } else {
+                                            Box {
+                                                IconButton(
+                                                    onClick = { menuExpanded = true },
+                                                    modifier = Modifier.size(24.dp)
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.MoreVert,
+                                                        contentDescription = "Klasör seçenekleri",
+                                                        tint = palette.textSecondary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                                DropdownMenu(
+                                                    expanded = menuExpanded,
+                                                    onDismissRequest = { menuExpanded = false }
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Yeniden Adlandır") },
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            folderToRename = folder
+                                                        }
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("Rengi Değiştir") },
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            folderToRecolor = folder
+                                                        }
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("Klasörü Sil", color = Color(0xFFDC2626)) },
+                                                        onClick = {
+                                                            menuExpanded = false
+                                                            onDeleteFolder(folder.id)
+                                                        }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -819,6 +939,31 @@ fun HomeLibraryScreen(
                                                 }
                                             }
                                         }
+                                        if (isReorderMode) {
+                                            Surface(
+                                                color = palette.cardBg.copy(alpha = 0.92f),
+                                                shape = RoundedCornerShape(10.dp),
+                                                shadowElevation = 3.dp,
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(4.dp)
+                                            ) {
+                                                Row {
+                                                    IconButton(
+                                                        onClick = { moveDocOrder(doc.documentId, -1) },
+                                                        modifier = Modifier.size(28.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.ChevronLeft, contentDescription = "Öne al", tint = palette.accentBlue, modifier = Modifier.size(18.dp))
+                                                    }
+                                                    IconButton(
+                                                        onClick = { moveDocOrder(doc.documentId, 1) },
+                                                        modifier = Modifier.size(28.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.ChevronRight, contentDescription = "Arkaya al", tint = palette.accentBlue, modifier = Modifier.size(18.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     Spacer(Modifier.height(8.dp))
                                     Row(
@@ -983,28 +1128,45 @@ fun HomeLibraryScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    Box {
-                                        IconButton(onClick = { menuExpanded = true }) {
-                                            Icon(Icons.Default.MoreVert, contentDescription = "Seçenekler", tint = palette.textSecondary)
+                                    if (isReorderMode) {
+                                        Row {
+                                            IconButton(
+                                                onClick = { moveDocOrder(doc.documentId, -1) },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Yukarı al", tint = palette.accentBlue)
+                                            }
+                                            IconButton(
+                                                onClick = { moveDocOrder(doc.documentId, 1) },
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Aşağı al", tint = palette.accentBlue)
+                                            }
                                         }
-                                        DropdownMenu(
-                                            expanded = menuExpanded,
-                                            onDismissRequest = { menuExpanded = false }
-                                        ) {
-                                            DropdownMenuItem(
-                                                text = { Text("Klasöre Taşı") },
-                                                onClick = {
-                                                    menuExpanded = false
-                                                    docToMove = doc
-                                                }
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("Çöp Kutusuna Taşı", color = Color(0xFFDC2626)) },
-                                                onClick = {
-                                                    menuExpanded = false
-                                                    onMoveToTrash(doc)
-                                                }
-                                            )
+                                    } else {
+                                        Box {
+                                            IconButton(onClick = { menuExpanded = true }) {
+                                                Icon(Icons.Default.MoreVert, contentDescription = "Seçenekler", tint = palette.textSecondary)
+                                            }
+                                            DropdownMenu(
+                                                expanded = menuExpanded,
+                                                onDismissRequest = { menuExpanded = false }
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Klasöre Taşı") },
+                                                    onClick = {
+                                                        menuExpanded = false
+                                                        docToMove = doc
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("Çöp Kutusuna Taşı", color = Color(0xFFDC2626)) },
+                                                    onClick = {
+                                                        menuExpanded = false
+                                                        onMoveToTrash(doc)
+                                                    }
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1067,6 +1229,101 @@ fun HomeLibraryScreen(
     }
 
     // ─── CREATE FOLDER DIALOG (WITH FULL COLOR PICKER!) ──────────────
+    // ─── SORTING & CUSTOM ORDER DIALOG (Samsung Notes style) ─────────
+    if (showSortDialog) {
+        AlertDialog(
+            onDismissRequest = { showSortDialog = false },
+            title = { Text("Sıralama Ölçütü", fontWeight = FontWeight.SemiBold, fontSize = 18.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        LibrarySortField.DATE_MODIFIED to "Değiştirilme tarihi",
+                        LibrarySortField.TITLE to "Başlık (Alfabetik)",
+                        LibrarySortField.FORMAT to "Dosya türü",
+                        LibrarySortField.CUSTOM to "Özel sıralama"
+                    ).forEach { (field, label) ->
+                        val selected = sortField == field
+                        Surface(
+                            color = if (selected) palette.accentBlueSoft else Color.Transparent,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onChangeSort(field, sortAscending)
+                                }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
+                            ) {
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = { onChangeSort(field, sortAscending) }
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    label,
+                                    color = if (selected) palette.accentBlue else palette.textPrimary,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        }
+                    }
+
+                    if (sortField != LibrarySortField.CUSTOM) {
+                        HorizontalDivider(color = palette.hairline)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            FilterChip(
+                                selected = !sortAscending,
+                                onClick = { onChangeSort(sortField, false) },
+                                label = {
+                                    Text(
+                                        if (sortField == LibrarySortField.DATE_MODIFIED) "Yeniden eskiye" else "Z → A (Azalan)",
+                                        fontSize = 12.sp
+                                    )
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = sortAscending,
+                                onClick = { onChangeSort(sortField, true) },
+                                label = {
+                                    Text(
+                                        if (sortField == LibrarySortField.DATE_MODIFIED) "Eskiden yeniye" else "A → Z (Artan)",
+                                        fontSize = 12.sp
+                                    )
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    } else {
+                        HorizontalDivider(color = palette.hairline)
+                        FilledTonalButton(
+                            onClick = {
+                                showSortDialog = false
+                                isReorderMode = true
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.SwapVert, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Özel Sıralamayı Düzenle")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSortDialog = false }) {
+                    Text("Tamam")
+                }
+            }
+        )
+    }
+
     if (showCreateFolderDialog) {
         var name by remember { mutableStateOf("") }
         var selectedColor by remember { mutableIntStateOf(FOLDER_PRESET_COLORS[0]) }

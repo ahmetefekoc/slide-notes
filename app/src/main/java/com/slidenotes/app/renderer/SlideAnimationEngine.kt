@@ -10,7 +10,9 @@ data class ElementAnimState(
     val translateXRatio: Float = 0f,
     val translateYRatio: Float = 0f,
     val scale: Float = 1f,
-    val rotationDeltaDeg: Float = 0f
+    val rotationDeltaDeg: Float = 0f,
+    val clipWipeProgress: Float = 1f,
+    val clipWipeDirection: AnimationDirection? = null
 )
 
 /**
@@ -25,17 +27,18 @@ object SlideAnimationEngine {
         animationModeEnabled: Boolean,
         completedStepCount: Int,
         activeStepIndex: Int,
-        activeStepProgress: Float
+        activeStepProgress: Float,
+        groupIds: List<String> = emptyList()
     ): ElementAnimState {
         if (!animationModeEnabled || steps.isEmpty()) {
             return ElementAnimState(visible = true, alpha = 1f)
         }
 
-        // Find all effects targeting this element in chronological order
+        // Find all effects targeting this element OR any parent group it belongs to
         val targeting = mutableListOf<Pair<Int, AnimationEffect>>()
         for (step in steps) {
             for (effect in step.effects) {
-                if (effect.targetElementId == elementId) {
+                if (effect.targetElementId == elementId || effect.targetElementId in groupIds) {
                     targeting.add(step.stepIndex to effect)
                 }
             }
@@ -52,6 +55,8 @@ object SlideAnimationEngine {
         var ty = 0f
         var scale = 1f
         var rotDelta = 0f
+        var wipeProgress = 1f
+        var wipeDirection: AnimationDirection? = null
 
         val p = activeStepProgress.coerceIn(0f, 1f)
         val eased = easeOutCubic(p)
@@ -114,9 +119,9 @@ object SlideAnimationEngine {
                                     scale = 0.25f + 0.75f * eased
                                 }
                                 AnimationType.WIPE -> {
-                                    alpha = eased
-                                    val dist = 1f - eased
-                                    tx = -dist * 0.08f
+                                    alpha = 1f
+                                    wipeProgress = eased
+                                    wipeDirection = effect.direction
                                 }
                                 else -> {
                                     alpha = eased
@@ -176,7 +181,9 @@ object SlideAnimationEngine {
             translateXRatio = tx,
             translateYRatio = ty,
             scale = scale,
-            rotationDeltaDeg = rotDelta
+            rotationDeltaDeg = rotDelta,
+            clipWipeProgress = wipeProgress.coerceIn(0f, 1f),
+            clipWipeDirection = wipeDirection
         )
     }
 

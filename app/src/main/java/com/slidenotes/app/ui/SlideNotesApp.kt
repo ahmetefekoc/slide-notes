@@ -9,17 +9,15 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FloatExponentialDecaySpec
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -29,6 +27,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -51,8 +51,12 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -60,12 +64,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.math.roundToInt
+import com.slidenotes.app.BuildConfig
 import com.slidenotes.app.model.*
 import com.slidenotes.app.parser.PresentationLoader
 import com.slidenotes.app.renderer.SlideBitmapCache
 import com.slidenotes.app.renderer.SlideCanvasRenderer
 import com.slidenotes.app.storage.AnnotationStore
+import com.slidenotes.app.update.UpdateChecker
+import com.slidenotes.app.update.UpdateInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -159,6 +167,19 @@ fun SlideNotesApp(incomingUri: Uri?) {
     var folders by remember { mutableStateOf(store.loadFolders()) }
     var selectedFolderId by remember { mutableStateOf<String?>(null) }
     var isGridView by remember { mutableStateOf(store.isGridView()) }
+    var librarySortField by remember { mutableStateOf(store.getLibrarySortField()) }
+    var librarySortAscending by remember { mutableStateOf(store.isLibrarySortAscending()) }
+    var customFolderOrder by remember { mutableStateOf(store.getCustomFolderOrder()) }
+    var customDocOrder by remember { mutableStateOf(store.getCustomDocOrder()) }
+    var availableUpdate by remember { mutableStateOf<UpdateInfo?>(null) }
+
+    // Check GitHub Releases asynchronously on startup (silent if offline; optional update!)
+    LaunchedEffect(Unit) {
+        val update = UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
+        if (update != null && update.latestTag != store.getSkippedUpdateTag()) {
+            availableUpdate = update
+        }
+    }
 
     fun refreshLibrary() {
         recentDocs = store.loadRecentDocuments()
@@ -445,6 +466,24 @@ fun SlideNotesApp(incomingUri: Uri?) {
                         onEmptyTrash = {
                             store.emptyTrash()
                             refreshLibrary()
+                        },
+                        sortField = librarySortField,
+                        sortAscending = librarySortAscending,
+                        customFolderOrder = customFolderOrder,
+                        customDocOrder = customDocOrder,
+                        onChangeSort = { field, asc ->
+                            librarySortField = field
+                            librarySortAscending = asc
+                            store.setLibrarySortField(field)
+                            store.setLibrarySortAscending(asc)
+                        },
+                        onUpdateCustomFolderOrder = { order ->
+                            customFolderOrder = order
+                            store.setCustomFolderOrder(order)
+                        },
+                        onUpdateCustomDocOrder = { order ->
+                            customDocOrder = order
+                            store.setCustomDocOrder(order)
                         }
                     )
                 } else {
@@ -468,6 +507,85 @@ fun SlideNotesApp(incomingUri: Uri?) {
                         )
                     }
                 }
+            }
+
+            availableUpdate?.let { info ->
+                AlertDialog(
+                    onDismissRequest = { availableUpdate = null },
+                    icon = { Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = palette.accentBlue) },
+                    title = {
+                        Text("Yeni Sürüm Mevcut!", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Mevcut: v${BuildConfig.VERSION_NAME}  →  Yeni: ${info.latestTag}",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                color = palette.accentBlue
+                            )
+                            if (info.releaseNotes.isNotBlank()) {
+                                Surface(
+                                    color = palette.appBg,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, palette.hairline),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 220.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(10.dp)
+                                    ) {
+                                        Text(
+                                            text = info.releaseNotes,
+                                            fontSize = 12.sp,
+                                            color = palette.textPrimary,
+                                            lineHeight = 18.sp
+                                        )
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "İsterseniz şimdi güncelleyebilir veya mevcut sürümü kullanmaya devam edebilirsiniz.",
+                                    fontSize = 13.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    store.setSkippedUpdateTag(info.latestTag)
+                                    availableUpdate = null
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                            ) {
+                                Text("Bu sürümü atla", fontSize = 12.sp, color = palette.textSecondary)
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                try {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl))
+                                    )
+                                } catch (_: Exception) {
+                                }
+                                availableUpdate = null
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue)
+                        ) {
+                            Text("Güncelle / İndir")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { availableUpdate = null }) {
+                            Text("Şimdi Değil")
+                        }
+                    }
+                )
             }
         }
     }
@@ -613,9 +731,15 @@ private fun PresentationEditorScreen(
     }
 
     var animationModeEnabled by remember { mutableStateOf(true) }
-    var completedSteps by remember(currentSlideIndex) { mutableIntStateOf(0) }
+    val completedStepsBySlide = remember(presentation.id) {
+        mutableStateMapOf<Int, Int>().apply {
+            savedData?.animationProgressBySlide?.forEach { (idx, step) -> put(idx, step) }
+        }
+    }
     var activeStepIndex by remember(currentSlideIndex) { mutableIntStateOf(-1) }
     val animProgress = remember { Animatable(1f) }
+    var textSelectionPopup by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val clipboardManager = LocalClipboardManager.current
 
     var currentTool by remember { mutableStateOf(DrawingTool.PEN) }
     var eraserMode by remember { mutableStateOf(EraserMode.OBJECT) }
@@ -637,6 +761,7 @@ private fun PresentationEditorScreen(
     val quickColors = remember { mutableStateListOf<Int>().apply { addAll(store.getQuickColors()) } }
     var quickWidthCount by remember { mutableIntStateOf(store.getQuickWidthCount()) }
     val quickWidths = remember { mutableStateListOf<Float>().apply { addAll(store.getQuickWidths()) } }
+    var toolbarDock by remember { mutableStateOf(store.getToolbarDockPosition()) }
     var showToolbarSettings by remember { mutableStateOf(false) }
     var editingQuickColorSlot by remember { mutableStateOf<Int?>(null) }
     var scrollMode by remember(presentation.id) {
@@ -665,6 +790,7 @@ private fun PresentationEditorScreen(
     val currentStrokes = strokesBySlide[currentSlideIndex].orEmpty()
     val currentImages = imagesBySlide[currentSlideIndex].orEmpty()
     val totalAnimSteps = currentSlide.animationSteps.size
+    val completedSteps = (completedStepsBySlide[currentSlideIndex] ?: 0).coerceIn(0, totalAnimSteps)
     val isPdfOrNote = presentation.format == PresentationFormat.PDF || presentation.format == PresentationFormat.NOTE
 
     fun persistNow() {
@@ -673,6 +799,7 @@ private fun PresentationEditorScreen(
         val blanksSnapshot = insertedBlankPages.toList()
         val deletedSnapshot = deletedOriginalSlideIndices.toList()
         val templatesSnapshot = notePageTemplates.toMap()
+        val animProgressSnapshot = completedStepsBySlide.toMap()
         val totalPages = activeSlides.size
         val modeSnapshot = scrollMode
         scope.launch(Dispatchers.IO) {
@@ -687,7 +814,8 @@ private fun PresentationEditorScreen(
                 totalNotePages = totalPages,
                 notePageTemplates = templatesSnapshot,
                 noteOrientation = noteOrientation,
-                pageScrollMode = modeSnapshot
+                pageScrollMode = modeSnapshot,
+                animationProgressBySlide = animProgressSnapshot
             )
         }
     }
@@ -955,7 +1083,8 @@ private fun PresentationEditorScreen(
             val duration = currentSlide.animationSteps.getOrNull(stepToPlay)
                 ?.effects?.maxOfOrNull { it.durationMs } ?: 450
             activeStepIndex = stepToPlay
-            completedSteps = stepToPlay + 1
+            completedStepsBySlide[currentSlideIndex] = stepToPlay + 1
+            persistNow()
             scope.launch {
                 animProgress.snapTo(0f)
                 animProgress.animateTo(
@@ -978,7 +1107,8 @@ private fun PresentationEditorScreen(
     fun playPrevAnimationOrSlide() {
         if (animationModeEnabled && completedSteps > 0) {
             activeStepIndex = -1
-            completedSteps = (completedSteps - 1).coerceAtLeast(0)
+            completedStepsBySlide[currentSlideIndex] = (completedSteps - 1).coerceAtLeast(0)
+            persistNow()
         } else if (currentSlideIndex > 0) {
             currentSlideIndex--
             if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
@@ -1089,29 +1219,33 @@ private fun PresentationEditorScreen(
             }
         }
 
-        // ─── TOP CLEAN SAMSUNG NOTES DRAWING TOOLBAR ─────────────────
-        Surface(
-            color = CardBg,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = 5.dp)
-                ) {
-                    IconButton(onClick = { showSlideList = !showSlideList }) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ViewList,
-                            contentDescription = "Sayfalar",
-                            tint = if (showSlideList) AccentBlue else TextSecondary
-                        )
-                    }
-
+        // ─── REUSABLE DOCKABLE DRAWING TOOLBAR (TOP / LEFT / RIGHT) ─
+        val toolbarItems: @Composable (Boolean) -> Unit = { isVertical ->
+            @Composable
+            fun ToolbarSep() {
+                if (isVertical) {
+                    Spacer(Modifier.height(4.dp))
+                    Box(Modifier.width(34.dp).height(1.dp).background(Hairline))
+                    Spacer(Modifier.height(4.dp))
+                } else {
+                    Spacer(Modifier.width(4.dp))
                     Box(Modifier.height(22.dp).width(1.dp).background(Hairline))
                     Spacer(Modifier.width(4.dp))
+                }
+            }
+
+            IconButton(
+                onClick = { showSlideList = !showSlideList },
+                modifier = if (isVertical) Modifier.size(40.dp) else Modifier
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ViewList,
+                    contentDescription = "Sayfalar",
+                    tint = if (showSlideList) AccentBlue else TextSecondary
+                )
+            }
+
+            ToolbarSep()
 
                     // KALEM + ANCHORED POPUP
                     Box {
@@ -1514,14 +1648,9 @@ private fun PresentationEditorScreen(
 
                     // ─── QUICK COLOR SHORTCUTS (0..6 customizable slots) ───
                     if (quickColorCount > 0) {
-                        Spacer(Modifier.width(4.dp))
-                        Box(Modifier.height(22.dp).width(1.dp).background(Hairline))
-                        Spacer(Modifier.width(6.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            quickColors.take(quickColorCount).forEachIndexed { idx, c ->
+                        ToolbarSep()
+                        val colorDots: @Composable () -> Unit = {
+                            quickColors.take(quickColorCount).forEach { c ->
                                 val isSel = activeColor == c
                                 Box(
                                     modifier = Modifier
@@ -1544,17 +1673,23 @@ private fun PresentationEditorScreen(
                                 )
                             }
                         }
+                        if (isVertical) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) { colorDots() }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) { colorDots() }
+                        }
                     }
 
                     // ─── QUICK THICKNESS SHORTCUTS (0..3 customizable slots) ─
                     if (quickWidthCount > 0) {
-                        Spacer(Modifier.width(6.dp))
-                        Box(Modifier.height(22.dp).width(1.dp).background(Hairline))
-                        Spacer(Modifier.width(6.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
+                        ToolbarSep()
+                        val widthDots: @Composable () -> Unit = {
                             quickWidths.take(quickWidthCount).forEach { wVal ->
                                 val isSel = kotlin.math.abs(penWidthRatio - wVal) < 0.0005f
                                 val dotSizeDp = (5f + (wVal / 0.015f) * 11f).coerceIn(5f, 16f).dp
@@ -1583,9 +1718,20 @@ private fun PresentationEditorScreen(
                                 }
                             }
                         }
+                        if (isVertical) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) { widthDots() }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) { widthDots() }
+                        }
                     }
 
-                    // Toolbar shortcut settings button (configure color/thickness counts & presets!)
+                    // Toolbar shortcut & dock settings button
                     IconButton(
                         onClick = {
                             openPopupTool = null
@@ -1593,16 +1739,15 @@ private fun PresentationEditorScreen(
                         },
                         modifier = Modifier.size(32.dp)
                     ) {
-                        Icon(Icons.Default.Tune, contentDescription = "Kısayol Ayarları", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Tune, contentDescription = "Çubuk Ayarları", tint = TextSecondary, modifier = Modifier.size(18.dp))
                     }
 
-                    Spacer(Modifier.width(4.dp))
-                    Box(Modifier.height(22.dp).width(1.dp).background(Hairline))
-                    Spacer(Modifier.width(2.dp))
+                    ToolbarSep()
 
                     IconButton(
                         onClick = { undo() },
-                        enabled = undoHistory.isNotEmpty()
+                        enabled = undoHistory.isNotEmpty(),
+                        modifier = if (isVertical) Modifier.size(38.dp) else Modifier
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.Undo,
@@ -1612,7 +1757,8 @@ private fun PresentationEditorScreen(
                     }
                     IconButton(
                         onClick = { redo() },
-                        enabled = redoHistory.isNotEmpty()
+                        enabled = redoHistory.isNotEmpty(),
+                        modifier = if (isVertical) Modifier.size(38.dp) else Modifier
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.Redo,
@@ -1621,77 +1767,171 @@ private fun PresentationEditorScreen(
                         )
                     }
 
-                    FilterChip(
-                        selected = scrollMode == PageScrollMode.VERTICAL_SCROLL,
-                        onClick = {
-                            scrollMode = if (scrollMode == PageScrollMode.PAGED) {
-                                PageScrollMode.VERTICAL_SCROLL
-                            } else {
-                                PageScrollMode.PAGED
-                            }
-                            persistNow()
-                        },
-                        label = {
-                            Text(
-                                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) "Dikey Kaydır" else "Sayfa Sayfa",
-                                fontSize = 11.sp
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) Icons.Default.ViewStream else Icons.Default.ViewCarousel,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        },
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-
-                    FilterChip(
-                        selected = stylusOnlyMode,
-                        onClick = { stylusOnlyMode = !stylusOnlyMode },
-                        label = {
-                            Text(if (stylusOnlyMode) "S Pen" else "Parmak+Kalem", fontSize = 11.sp)
-                        },
-                        leadingIcon = {
-                            Icon(
-                                if (stylusOnlyMode) Icons.Default.Draw else Icons.Default.TouchApp,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        },
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-
-                    val shownZoom = if (scrollMode == PageScrollMode.VERTICAL_SCROLL) verticalZoomScale else currentZoom
-                    if (shownZoom > 1.05f) {
-                        AssistChip(
+                    if (isVertical) {
+                        ToolButton(
+                            icon = if (scrollMode == PageScrollMode.VERTICAL_SCROLL) Icons.Default.ViewStream else Icons.Default.ViewCarousel,
+                            label = if (scrollMode == PageScrollMode.VERTICAL_SCROLL) "Dikey" else "Sayfa",
+                            selected = scrollMode == PageScrollMode.VERTICAL_SCROLL,
+                            iconTint = if (scrollMode == PageScrollMode.VERTICAL_SCROLL) AccentBlue else TextSecondary,
                             onClick = {
-                                if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
-                                    verticalZoomScale = 1f
-                                    verticalPanXPx = 0f
+                                scrollMode = if (scrollMode == PageScrollMode.PAGED) PageScrollMode.VERTICAL_SCROLL else PageScrollMode.PAGED
+                                persistNow()
+                            }
+                        )
+                        ToolButton(
+                            icon = if (stylusOnlyMode) Icons.Default.Draw else Icons.Default.TouchApp,
+                            label = if (stylusOnlyMode) "S Pen" else "El",
+                            selected = stylusOnlyMode,
+                            iconTint = if (stylusOnlyMode) AccentBlue else TextSecondary,
+                            onClick = { stylusOnlyMode = !stylusOnlyMode }
+                        )
+                    } else {
+                        FilterChip(
+                            selected = scrollMode == PageScrollMode.VERTICAL_SCROLL,
+                            onClick = {
+                                scrollMode = if (scrollMode == PageScrollMode.PAGED) {
+                                    PageScrollMode.VERTICAL_SCROLL
                                 } else {
-                                    stageViewRef?.resetZoom()
+                                    PageScrollMode.PAGED
                                 }
+                                persistNow()
                             },
-                            label = { Text("${(shownZoom * 100).toInt()}%", fontSize = 11.sp) }
+                            label = {
+                                Text(
+                                    if (scrollMode == PageScrollMode.VERTICAL_SCROLL) "Dikey Kaydır" else "Sayfa Sayfa",
+                                    fontSize = 11.sp
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    if (scrollMode == PageScrollMode.VERTICAL_SCROLL) Icons.Default.ViewStream else Icons.Default.ViewCarousel,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+
+                        FilterChip(
+                            selected = stylusOnlyMode,
+                            onClick = { stylusOnlyMode = !stylusOnlyMode },
+                            label = {
+                                Text(if (stylusOnlyMode) "S Pen" else "Parmak+Kalem", fontSize = 11.sp)
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    if (stylusOnlyMode) Icons.Default.Draw else Icons.Default.TouchApp,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            modifier = Modifier.padding(horizontal = 4.dp)
                         )
                     }
 
-                    IconButton(onClick = onToggleDarkMode) {
+                    val shownZoom = if (scrollMode == PageScrollMode.VERTICAL_SCROLL) verticalZoomScale else currentZoom
+                    if (shownZoom > 1.05f) {
+                        if (isVertical) {
+                            Surface(
+                                color = AccentBlueSoft,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .padding(vertical = 2.dp)
+                                    .clickable {
+                                        if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
+                                            verticalZoomScale = 1f
+                                            verticalPanXPx = 0f
+                                        } else {
+                                            stageViewRef?.resetZoom()
+                                        }
+                                    }
+                            ) {
+                                Text(
+                                    "${(shownZoom * 100).toInt()}%",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = AccentBlue,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                )
+                            }
+                        } else {
+                            AssistChip(
+                                onClick = {
+                                    if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
+                                        verticalZoomScale = 1f
+                                        verticalPanXPx = 0f
+                                    } else {
+                                        stageViewRef?.resetZoom()
+                                    }
+                                },
+                                label = { Text("${(shownZoom * 100).toInt()}%", fontSize = 11.sp) }
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onToggleDarkMode,
+                        modifier = if (isVertical) Modifier.size(38.dp) else Modifier
+                    ) {
                         Icon(
                             imageVector = if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
                             contentDescription = "Tema Değiştir",
                             tint = TextSecondary
                         )
                     }
+        }
+
+        @Composable
+        fun DockedDrawingToolbar(dock: ToolbarDockPosition) {
+            if (dock == ToolbarDockPosition.TOP) {
+                Surface(color = CardBg, modifier = Modifier.fillMaxWidth()) {
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            toolbarItems(false)
+                        }
+                        HorizontalDivider(color = Hairline, thickness = 1.dp)
+                    }
                 }
-                HorizontalDivider(color = Hairline, thickness = 1.dp)
+            } else {
+                Surface(color = CardBg, modifier = Modifier.width(64.dp).fillMaxHeight()) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        if (dock == ToolbarDockPosition.RIGHT) {
+                            Box(Modifier.fillMaxHeight().width(1.dp).background(Hairline))
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
+                                .padding(vertical = 6.dp, horizontal = 3.dp)
+                        ) {
+                            toolbarItems(true)
+                        }
+                        if (dock == ToolbarDockPosition.LEFT) {
+                            Box(Modifier.fillMaxHeight().width(1.dp).background(Hairline))
+                        }
+                    }
+                }
             }
         }
 
-        // ─── MAIN STAGE: VISUAL THUMBNAIL DRAWER + SLIDE/PDF CANVAS ──
+        if (toolbarDock == ToolbarDockPosition.TOP) {
+            DockedDrawingToolbar(ToolbarDockPosition.TOP)
+        }
+
+        // ─── MAIN STAGE: [LEFT TOOLBAR?] + SLIDE DRAWER + CANVAS + [RIGHT TOOLBAR?] ─
         Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (toolbarDock == ToolbarDockPosition.LEFT) {
+                DockedDrawingToolbar(ToolbarDockPosition.LEFT)
+            }
             if (showSlideList) {
                 Surface(
                     color = CardBg,
@@ -1828,10 +2068,23 @@ private fun PresentationEditorScreen(
                 }
             }
 
-            // Sync currentSlideIndex while scrolling in Vertical Scroll mode
-            LaunchedEffect(verticalListState.firstVisibleItemIndex, scrollMode) {
+            // Sync currentSlideIndex to the slide occupying the most viewport area in Vertical Scroll mode
+            val dominantVerticalSlideIdx by remember {
+                derivedStateOf {
+                    val info = verticalListState.layoutInfo
+                    val vpStart = info.viewportStartOffset
+                    val vpEnd = info.viewportEndOffset
+                    val best = info.visibleItemsInfo.maxByOrNull { item ->
+                        val top = item.offset.coerceAtLeast(vpStart)
+                        val bot = (item.offset + item.size).coerceAtMost(vpEnd)
+                        (bot - top).coerceAtLeast(0)
+                    }
+                    best?.index ?: verticalListState.firstVisibleItemIndex
+                }
+            }
+            LaunchedEffect(dominantVerticalSlideIdx, scrollMode) {
                 if (scrollMode == PageScrollMode.VERTICAL_SCROLL) {
-                    val visIdx = verticalListState.firstVisibleItemIndex.coerceIn(0, (activeSlides.size - 1).coerceAtLeast(0))
+                    val visIdx = dominantVerticalSlideIdx.coerceIn(0, (activeSlides.size - 1).coerceAtLeast(0))
                     if (visIdx != currentSlideIndex) {
                         currentSlideIndex = visIdx
                     }
@@ -1878,59 +2131,20 @@ private fun PresentationEditorScreen(
                     val maxPanXPx = with(density) {
                         ((zoomedPageW - viewportW).toPx() * 0.5f + 24.dp.toPx()).coerceAtLeast(0f)
                     }
+                    var stageOriginWinX by remember { mutableFloatStateOf(0f) }
+                    var stageOriginWinY by remember { mutableFloatStateOf(0f) }
+                    var verticalFlingJob by remember { mutableStateOf<Job?>(null) }
 
-                    // Parent-level 2-finger focal-point pinch-zoom & pan (works in BOTH S Pen Mode AND Finger+Pen Mode!)
+                    // Zero PointerEventPass.Initial consume() above AndroidView!
+                    // SlideStageView handles 1-finger scroll/fling & 2-finger focal-point pinch-zoom directly
+                    // and NEVER returns false on ACTION_DOWN, so resting a palm NEVER cancels the 1st S Pen stroke!
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(basePageW, viewportWPx) {
-                                awaitEachGesture {
-                                    while (true) {
-                                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                                        val now = System.currentTimeMillis()
-                                        if (isStylusHoveringStage || (now - lastStylusStageMs) < 420L) {
-                                            if (event.changes.none { it.pressed }) break
-                                            continue
-                                        }
-                                        val activeFingers = event.changes.filter {
-                                            it.pressed && it.type != PointerType.Stylus && it.type != PointerType.Eraser
-                                        }
-                                        if (activeFingers.size >= 2) {
-                                            val zoomChange = event.calculateZoom()
-                                            val panChange = event.calculatePan()
-                                            val centroid = event.calculateCentroid(useCurrent = true)
-
-                                            if (zoomChange != 1f || panChange.x != 0f || panChange.y != 0f) {
-                                                val prevZoom = verticalZoomScale
-                                                val nextZoom = (prevZoom * zoomChange).coerceIn(1f, 4f)
-                                                val factor = nextZoom / prevZoom
-
-                                                if (nextZoom <= 1.02f) {
-                                                    verticalPanXPx = 0f
-                                                } else {
-                                                    val newZoomW = basePageW * nextZoom
-                                                    val limX = with(density) {
-                                                        ((newZoomW - viewportW).toPx() * 0.5f + 24.dp.toPx()).coerceAtLeast(0f)
-                                                    }
-                                                    val focalFromCenterX = centroid.x - viewportWPx * 0.5f
-                                                    val newPanX = (verticalPanXPx - focalFromCenterX) * factor + focalFromCenterX + panChange.x
-                                                    verticalPanXPx = newPanX.coerceIn(-limX, limX)
-                                                }
-
-                                                verticalZoomScale = nextZoom
-
-                                                // Scroll LazyColumn by the exact vertical focal-point shift so the spot under your fingers stays pinned!
-                                                val localY = verticalListState.firstVisibleItemScrollOffset + centroid.y
-                                                val scrollDeltaY = localY * (factor - 1f) - panChange.y
-                                                if (scrollDeltaY != 0f) {
-                                                    verticalListState.dispatchRawDelta(scrollDeltaY)
-                                                }
-                                            }
-                                            event.changes.forEach { it.consume() }
-                                        }
-                                        if (event.changes.none { it.pressed }) break
-                                    }
-                                }
+                            .onGloballyPositioned { coords ->
+                                val pos = coords.positionInWindow()
+                                stageOriginWinX = pos.x
+                                stageOriginWinY = pos.y
                             }
                     ) {
                         LazyColumn(
@@ -1959,10 +2173,12 @@ private fun PresentationEditorScreen(
                                             view.slideAspectRatio = presentation.aspectRatio
                                             view.slideWidthPt = presentation.slideWidthPt
                                             view.bitmapCache = bitmapCache
-                                            view.animationModeEnabled = false
-                                            view.completedStepCount = pageSlide.animationSteps.size
-                                            view.activeStepIndex = -1
-                                            view.activeStepProgress = 1f
+                                            val isCurrentPage = (pageIdx == currentSlideIndex)
+                                            val savedPageSteps = (completedStepsBySlide[pageIdx] ?: 0).coerceIn(0, pageSlide.animationSteps.size)
+                                            view.animationModeEnabled = animationModeEnabled
+                                            view.completedStepCount = savedPageSteps
+                                            view.activeStepIndex = if (isCurrentPage) activeStepIndex else -1
+                                            view.activeStepProgress = if (isCurrentPage) animProgress.value else 1f
                                             view.strokes = pageStrokes
                                             view.userImages = pageImages
                                             view.selectedImageId = if (currentSlideIndex == pageIdx) selectedImageId else null
@@ -1980,7 +2196,60 @@ private fun PresentationEditorScreen(
                                             view.externalStylusHovering = isStylusHoveringStage
                                             view.allowParentScrollOnFinger = true
                                             view.useExternalZoom = true
-                                            view.onExternalPinchDelta = null
+                                            view.onExternalScrollDelta = { dx, dy ->
+                                                verticalFlingJob?.cancel()
+                                                if (dy != 0f) {
+                                                    verticalListState.dispatchRawDelta(-dy)
+                                                }
+                                                if (verticalZoomScale > 1.02f && dx != 0f) {
+                                                    verticalPanXPx = (verticalPanXPx + dx).coerceIn(-maxPanXPx, maxPanXPx)
+                                                }
+                                            }
+                                            view.onExternalFling = { velocityY ->
+                                                verticalFlingJob?.cancel()
+                                                verticalFlingJob = scope.launch {
+                                                    var prev = 0f
+                                                    animateDecay(
+                                                        initialValue = 0f,
+                                                        initialVelocity = velocityY,
+                                                        animationSpec = FloatExponentialDecaySpec(frictionMultiplier = 1.6f)
+                                                    ) { value, _ ->
+                                                        val delta = value - prev
+                                                        prev = value
+                                                        if (delta != 0f) {
+                                                            verticalListState.dispatchRawDelta(delta)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            view.onExternalZoomPan = { scaleFactor, panDx, panDy, focusWinX, focusWinY ->
+                                                verticalFlingJob?.cancel()
+                                                val centroidX = focusWinX - stageOriginWinX
+                                                val centroidY = focusWinY - stageOriginWinY
+                                                val prevZoom = verticalZoomScale
+                                                val nextZoom = (prevZoom * scaleFactor).coerceIn(1f, 4f)
+                                                val factor = nextZoom / prevZoom
+
+                                                if (nextZoom <= 1.02f) {
+                                                    verticalPanXPx = 0f
+                                                } else {
+                                                    val newZoomW = basePageW * nextZoom
+                                                    val limX = with(density) {
+                                                        ((newZoomW - viewportW).toPx() * 0.5f + 24.dp.toPx()).coerceAtLeast(0f)
+                                                    }
+                                                    val focalFromCenterX = centroidX - viewportWPx * 0.5f
+                                                    val newPanX = (verticalPanXPx - focalFromCenterX) * factor + focalFromCenterX + panDx
+                                                    verticalPanXPx = newPanX.coerceIn(-limX, limX)
+                                                }
+
+                                                verticalZoomScale = nextZoom
+
+                                                val localY = verticalListState.firstVisibleItemScrollOffset + centroidY
+                                                val scrollDeltaY = localY * (factor - 1f) - panDy
+                                                if (scrollDeltaY != 0f) {
+                                                    verticalListState.dispatchRawDelta(scrollDeltaY)
+                                                }
+                                            }
                                             view.onStrokeCommitted = { newStroke ->
                                                 currentSlideIndex = pageIdx
                                                 pushUndoSnapshot()
@@ -2008,8 +2277,12 @@ private fun PresentationEditorScreen(
                                                 lassoRecolorTarget = pageIdx to ids
                                             }
                                             view.onStylusHoverActiveChanged = { hovering ->
+                                                if (hovering) verticalFlingJob?.cancel()
                                                 lastStylusStageMs = System.currentTimeMillis()
                                                 isStylusHoveringStage = hovering
+                                            }
+                                            view.onTextLongPressed = { hitTxt, allTxt ->
+                                                textSelectionPopup = hitTxt to allTxt
                                             }
                                         },
                                         modifier = Modifier.fillMaxSize().clipToBounds()
@@ -2074,6 +2347,9 @@ private fun PresentationEditorScreen(
                                 lastStylusStageMs = System.currentTimeMillis()
                                 isStylusHoveringStage = hovering
                             }
+                            view.onTextLongPressed = { hitTxt, allTxt ->
+                                textSelectionPopup = hitTxt to allTxt
+                            }
                         },
                         modifier = Modifier.fillMaxSize().clipToBounds()
                     )
@@ -2120,7 +2396,6 @@ private fun PresentationEditorScreen(
                                 selected = animationModeEnabled,
                                 onClick = {
                                     animationModeEnabled = !animationModeEnabled
-                                    completedSteps = 0
                                     activeStepIndex = -1
                                 },
                                 label = {
@@ -2142,8 +2417,9 @@ private fun PresentationEditorScreen(
                             if (animationModeEnabled && completedSteps > 0) {
                                 IconButton(
                                     onClick = {
-                                        completedSteps = 0
+                                        completedStepsBySlide[currentSlideIndex] = 0
                                         activeStepIndex = -1
+                                        persistNow()
                                     },
                                     modifier = Modifier.size(30.dp)
                                 ) {
@@ -2178,7 +2454,89 @@ private fun PresentationEditorScreen(
                     }
                 }
             }
+
+            if (toolbarDock == ToolbarDockPosition.RIGHT) {
+                DockedDrawingToolbar(ToolbarDockPosition.RIGHT)
+            }
         }
+    }
+
+    textSelectionPopup?.let { (hitText, allSlideText) ->
+        var showAllSlideText by remember(hitText, allSlideText) { mutableStateOf(false) }
+        val displayedText = if (showAllSlideText) allSlideText else hitText
+        val hasMoreTextOnSlide = allSlideText.length > hitText.length + 4
+        var copiedBanner by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { textSelectionPopup = null },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Metni Seç / Kopyala", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                    if (hasMoreTextOnSlide) {
+                        FilterChip(
+                            selected = showAllSlideText,
+                            onClick = { showAllSlideText = !showAllSlideText },
+                            label = { Text(if (showAllSlideText) "Tüm Slayt" else "Bu Kutu", fontSize = 11.sp) },
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (copiedBanner) "Panoya kopyalandı!" else "İstediğiniz kelimeyi seçmek için metnin üzerine basılı tutun veya sürükleyin.",
+                        fontSize = 12.sp,
+                        color = if (copiedBanner) AccentBlue else TextSecondary
+                    )
+                    Surface(
+                        color = AppBg,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, Hairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 60.dp, max = 320.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp)
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = displayedText,
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    lineHeight = 22.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        clipboardManager.setText(AnnotatedString(displayedText))
+                        copiedBanner = true
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Tümünü Kopyala")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { textSelectionPopup = null }) {
+                    Text("Kapat")
+                }
+            }
+        )
     }
 
     if (showColorPicker) {
@@ -2196,13 +2554,37 @@ private fun PresentationEditorScreen(
         )
     }
 
-    // ─── TOOLBAR QUICK SHORTCUTS SETTINGS DIALOG ─────────────────────
+    // ─── TOOLBAR QUICK SHORTCUTS & DOCK SETTINGS DIALOG ──────────────
     if (showToolbarSettings) {
         AlertDialog(
             onDismissRequest = { showToolbarSettings = false },
-            title = { Text("Üst Çubuk Kısayolları", fontWeight = FontWeight.SemiBold, fontSize = 18.sp) },
+            title = { Text("Çizim Çubuğu Ayarları", fontWeight = FontWeight.SemiBold, fontSize = 18.sp) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                ) {
+                    // Dock Position: TOP / LEFT / RIGHT
+                    Text("Çubuk Konumu", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = TextPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            ToolbarDockPosition.TOP to "Yukarı",
+                            ToolbarDockPosition.LEFT to "Sol",
+                            ToolbarDockPosition.RIGHT to "Sağ"
+                        ).forEach { (pos, label) ->
+                            FilterChip(
+                                selected = toolbarDock == pos,
+                                onClick = {
+                                    toolbarDock = pos
+                                    store.setToolbarDockPosition(pos)
+                                },
+                                label = { Text(label, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = Hairline)
+
                     // Quick Color Count (0..6)
                     Text("Hızlı Renk Sayısı (En fazla 6)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = TextPrimary)
                     Row(

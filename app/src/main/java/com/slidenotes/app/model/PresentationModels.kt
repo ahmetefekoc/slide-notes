@@ -64,6 +64,7 @@ sealed class SlideElement {
     abstract val rotationDeg: Float
     abstract val flipH: Boolean
     abstract val flipV: Boolean
+    abstract val groupIds: List<String>
 
     data class Shape(
         override val id: String,
@@ -74,11 +75,15 @@ sealed class SlideElement {
         override val rotationDeg: Float = 0f,
         override val flipH: Boolean = false,
         override val flipV: Boolean = false,
+        override val groupIds: List<String> = emptyList(),
         val geometry: ShapeGeometry = ShapeGeometry.RECT,
         val fill: FillStyle = FillStyle.None,
         val stroke: StrokeStyle? = null,
         val text: RichText? = null,
-        val placeholderType: String? = null
+        val placeholderType: String? = null,
+        val customPaths: List<CustomSubPath> = emptyList(),
+        val hasStartArrow: Boolean = false,
+        val hasEndArrow: Boolean = false
     ) : SlideElement()
 
     data class Image(
@@ -90,6 +95,7 @@ sealed class SlideElement {
         override val rotationDeg: Float = 0f,
         override val flipH: Boolean = false,
         override val flipV: Boolean = false,
+        override val groupIds: List<String> = emptyList(),
         val mediaPath: String,
         val cornerRadiusRatio: Float = 0f,
         val cropLeft: Float = 0f,
@@ -107,6 +113,7 @@ sealed class SlideElement {
         override val rotationDeg: Float = 0f,
         override val flipH: Boolean = false,
         override val flipV: Boolean = false,
+        override val groupIds: List<String> = emptyList(),
         val stroke: StrokeStyle = StrokeStyle(color = ColorUtil.DARK_GRAY, widthPt = 1.5f),
         val hasStartArrow: Boolean = false,
         val hasEndArrow: Boolean = false
@@ -121,6 +128,7 @@ sealed class SlideElement {
         override val rotationDeg: Float = 0f,
         override val flipH: Boolean = false,
         override val flipV: Boolean = false,
+        override val groupIds: List<String> = emptyList(),
         val rows: List<TableRow>,
         val colWidths: List<Float>
     ) : SlideElement()
@@ -148,10 +156,26 @@ enum class ShapeGeometry {
     LEFT_ARROW,
     UP_ARROW,
     DOWN_ARROW,
+    UP_DOWN_ARROW,
+    LEFT_RIGHT_ARROW,
     DIAMOND,
     STAR,
     LINE
 }
+
+sealed class CustomPathCmd {
+    data class MoveTo(val x: Float, val y: Float) : CustomPathCmd()
+    data class LineTo(val x: Float, val y: Float) : CustomPathCmd()
+    data class CubicTo(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val x3: Float, val y3: Float) : CustomPathCmd()
+    data class QuadTo(val x1: Float, val y1: Float, val x2: Float, val y2: Float) : CustomPathCmd()
+    data object Close : CustomPathCmd()
+}
+
+data class CustomSubPath(
+    val commands: List<CustomPathCmd>,
+    val fillAllowed: Boolean = true,
+    val strokeAllowed: Boolean = true
+)
 
 sealed class FillStyle {
     data object None : FillStyle()
@@ -174,6 +198,12 @@ enum class VerticalAlign {
     TOP, MIDDLE, BOTTOM
 }
 
+enum class TextAutoFitMode {
+    NONE,
+    SHAPE_FIT,
+    NORM_FIT
+}
+
 data class RichText(
     val paragraphs: List<TextParagraph>,
     val verticalAlign: VerticalAlign = VerticalAlign.TOP,
@@ -183,17 +213,23 @@ data class RichText(
     val paddingBottomRatio: Float = 0.005f,
     /** OOXML normAutofit fontScale (e.g. 0.8f = 80%) */
     val fontScale: Float = 1f,
-    val wrapText: Boolean = true
+    val wrapText: Boolean = true,
+    val autoFitMode: TextAutoFitMode = TextAutoFitMode.NONE
 )
 
 data class TextParagraph(
     val runs: List<TextRun>,
     val alignment: TextAlign = TextAlign.LEFT,
     val bullet: String? = null,
+    val bulletColor: Int? = null,
     val level: Int = 0,
     val spaceBeforePt: Float = 0f,
     val spaceAfterPt: Float = 4f,
-    val lineSpacingMultiplier: Float = 1.15f
+    val lineSpacingMultiplier: Float = 1.15f,
+    val leftMarginPt: Float = 0f,
+    val defaultTabSizePt: Float = 72f,
+    val tabStopsPt: List<Float> = emptyList(),
+    val emptyFontSizePt: Float = 16f
 )
 
 data class TextRun(
@@ -204,7 +240,9 @@ data class TextRun(
     val italic: Boolean = false,
     val underline: Boolean = false,
     val strikethrough: Boolean = false,
-    val fontFamily: String? = null
+    val fontFamily: String? = null,
+    /** Positive = superscript (e.g. +30f), negative = subscript (e.g. -25f) */
+    val baselinePercent: Float = 0f
 )
 
 /**

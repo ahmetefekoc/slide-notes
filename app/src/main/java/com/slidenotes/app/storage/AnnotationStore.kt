@@ -90,6 +90,62 @@ class AnnotationStore(context: Context) {
     fun isTapeAutoTextSize(): Boolean = prefs.getBoolean("tape_auto_text_size", false)
     fun setTapeAutoTextSize(enabled: Boolean) = prefs.edit().putBoolean("tape_auto_text_size", enabled).apply()
 
+    fun getToolbarDockPosition(): ToolbarDockPosition {
+        val raw = prefs.getString("toolbar_dock_pos", ToolbarDockPosition.TOP.name)
+        return ToolbarDockPosition.entries.firstOrNull { it.name == raw } ?: ToolbarDockPosition.TOP
+    }
+
+    fun setToolbarDockPosition(pos: ToolbarDockPosition) {
+        prefs.edit().putString("toolbar_dock_pos", pos.name).apply()
+    }
+
+    fun getLibrarySortField(): LibrarySortField {
+        val raw = prefs.getString("lib_sort_field", LibrarySortField.DATE_MODIFIED.name)
+        return LibrarySortField.entries.firstOrNull { it.name == raw } ?: LibrarySortField.DATE_MODIFIED
+    }
+
+    fun setLibrarySortField(field: LibrarySortField) {
+        prefs.edit().putString("lib_sort_field", field.name).apply()
+    }
+
+    fun isLibrarySortAscending(): Boolean = prefs.getBoolean("lib_sort_asc", false)
+
+    fun setLibrarySortAscending(asc: Boolean) {
+        prefs.edit().putBoolean("lib_sort_asc", asc).apply()
+    }
+
+    fun getCustomFolderOrder(): List<String> {
+        val raw = prefs.getString("custom_folder_order", null) ?: return emptyList()
+        return try {
+            json.decodeFromString<List<String>>(raw)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun setCustomFolderOrder(ids: List<String>) {
+        prefs.edit().putString("custom_folder_order", json.encodeToString(ids)).apply()
+    }
+
+    fun getCustomDocOrder(): List<String> {
+        val raw = prefs.getString("custom_doc_order", null) ?: return emptyList()
+        return try {
+            json.decodeFromString<List<String>>(raw)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun setCustomDocOrder(ids: List<String>) {
+        prefs.edit().putString("custom_doc_order", json.encodeToString(ids)).apply()
+    }
+
+    fun getSkippedUpdateTag(): String? = prefs.getString("skipped_update_tag", null)
+
+    fun setSkippedUpdateTag(tag: String) {
+        prefs.edit().putString("skipped_update_tag", tag).apply()
+    }
+
     fun saveDocumentThumbnail(documentId: String, bitmap: Bitmap): String? {
         return try {
             val outFile = File(docThumbsDir, "$documentId.png")
@@ -134,11 +190,13 @@ class AnnotationStore(context: Context) {
         totalNotePages: Int = 1,
         notePageTemplates: Map<Int, PageTemplate> = emptyMap(),
         noteOrientation: PageOrientation = PageOrientation.PORTRAIT,
-        pageScrollMode: PageScrollMode = PageScrollMode.PAGED
+        pageScrollMode: PageScrollMode = PageScrollMode.PAGED,
+        animationProgressBySlide: Map<Int, Int> = emptyMap()
     ) {
         try {
             val cleanedStrokes = slides.filterValues { it.isNotEmpty() }
             val cleanedImages = imagesBySlide.filterValues { it.isNotEmpty() }
+            val cleanedAnimProgress = animationProgressBySlide.filterValues { it > 0 }
             val payload = DocumentAnnotations(
                 documentId = documentId,
                 title = title,
@@ -152,7 +210,8 @@ class AnnotationStore(context: Context) {
                 totalNotePages = totalNotePages,
                 notePageTemplates = notePageTemplates,
                 noteOrientation = noteOrientation,
-                pageScrollMode = pageScrollMode
+                pageScrollMode = pageScrollMode,
+                animationProgressBySlide = cleanedAnimProgress
             )
             val file = File(annotationsDir, "$documentId.json")
             file.writeText(json.encodeToString(payload))

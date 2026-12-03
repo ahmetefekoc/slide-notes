@@ -10,8 +10,13 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.style.AbsoluteSizeSpan
 import android.text.style.ForegroundColorSpan
+import android.text.style.LeadingMarginSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
+import android.text.style.SubscriptSpan
+import android.text.style.SuperscriptSpan
+import android.text.style.TabStopSpan
+import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import android.util.LruCache
 import com.slidenotes.app.model.*
@@ -59,7 +64,18 @@ class SlideBitmapCache(
 
         val bytes = media[path] ?: return null
         val bmp = try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            var sampleSize = 1
+            while (maxDim / sampleSize > 2048) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         } catch (_: Exception) {
             null
         }
@@ -211,7 +227,8 @@ object SlideCanvasRenderer {
                 animationModeEnabled = animationModeEnabled,
                 completedStepCount = completedStepCount,
                 activeStepIndex = activeStepIndex,
-                activeStepProgress = activeStepProgress
+                activeStepProgress = activeStepProgress,
+                groupIds = element.groupIds
             )
             if (!anim.visible) continue
 
@@ -248,6 +265,17 @@ object SlideCanvasRenderer {
             }
 
             val rect = RectF(left, top, left + width, top + height)
+            val wipeDir = anim.clipWipeDirection
+            if (wipeDir != null && anim.clipWipeProgress < 0.999f) {
+                val wp = anim.clipWipeProgress
+                val pad = 12f
+                when (wipeDir) {
+                    AnimationDirection.LEFT -> canvas.clipRect(rect.left - pad, rect.top - pad, rect.left + rect.width() * wp + pad, rect.bottom + pad)
+                    AnimationDirection.RIGHT -> canvas.clipRect(rect.right - rect.width() * wp - pad, rect.top - pad, rect.right + pad, rect.bottom + pad)
+                    AnimationDirection.TOP -> canvas.clipRect(rect.left - pad, rect.top - pad, rect.right + pad, rect.top + rect.height() * wp + pad)
+                    AnimationDirection.BOTTOM -> canvas.clipRect(rect.left - pad, rect.bottom - rect.height() * wp - pad, rect.right + pad, rect.bottom + pad)
+                }
+            }
             when (element) {
                 is SlideElement.Shape -> drawShape(canvas, element, rect, slideWidth, safeWidthPt, bitmapCache)
                 is SlideElement.Image -> drawImage(canvas, element, rect, bitmapCache)
@@ -367,45 +395,134 @@ object SlideCanvasRenderer {
         slideWidthPt: Float,
         bitmapCache: SlideBitmapCache
     ) {
-        val path = buildGeometryPath(shape.geometry, rect)
-
-        when (val fill = shape.fill) {
-            is FillStyle.Solid -> {
-                fillPaint.shader = null
-                fillPaint.color = fill.color
-                canvas.drawPath(path, fillPaint)
-            }
-            is FillStyle.Gradient -> {
-                val rad = Math.toRadians(fill.angleDeg.toDouble())
-                val cx = rect.centerX()
-                val cy = rect.centerY()
-                val dx = cos(rad).toFloat() * rect.width() / 2f
-                val dy = sin(rad).toFloat() * rect.height() / 2f
-                fillPaint.shader = LinearGradient(
-                    cx - dx, cy - dy, cx + dx, cy + dy,
-                    fill.startColor, fill.endColor, Shader.TileMode.CLAMP
-                )
-                canvas.drawPath(path, fillPaint)
-                fillPaint.shader = null
-            }
-            is FillStyle.Image -> {
-                val bmp = bitmapCache.getBitmap(fill.mediaPath)
-                if (bmp != null) {
-                    val save = canvas.save()
-                    canvas.clipPath(path)
-                    canvas.drawBitmap(bmp, null, rect, bitmapPaint)
-                    canvas.restoreToCount(save)
+        fun drawFillPath(p: Path) {
+            when (val fill = shape.fill) {
+                is FillStyle.Solid -> {
+                    fillPaint.shader = null
+                    fillPaint.color = fill.color
+                    canvas.drawPath(p, fillPaint)
                 }
+                is FillStyle.Gradient -> {
+                    val rad = Math.toRadians(fill.angleDeg.toDouble())
+                    val cx = rect.centerX()
+                    val cy = rect.centerY()
+                    val dx = cos(rad).toFloat() * rect.width() / 2f
+                    val dy = sin(rad).toFloat() * rect.height() / 2f
+                    fillPaint.shader = LinearGradient(
+                        cx - dx, cy - dy, cx + dx, cy + dy,
+                        fill.startColor, fill.endColor, Shader.TileMode.CLAMP
+                    )
+                    canvas.drawPath(p, fillPaint)
+                    fillPaint.shader = null
+                }
+                is FillStyle.Image -> {
+                    val bmp = bitmapCache.getBitmap(fill.mediaPath)
+                    if (bmp != null) {
+                        val save = canvas.save()
+                        canvas.clipPath(p)
+                        canvas.drawBitmap(bmp, null, rect, bitmapPaint)
+                        canvas.restoreToCount(save)
+                    }
+                }
+                FillStyle.None -> {}
             }
-            FillStyle.None -> {}
         }
 
-        shape.stroke?.let { st ->
-            strokePaint.color = st.color
-            strokePaint.strokeWidth = (st.widthPt * slideWidth / slideWidthPt).coerceAtLeast(1f)
-            strokePaint.pathEffect = if (st.dashed) DashPathEffect(floatArrayOf(12f, 8f), 0f) else null
-            canvas.drawPath(path, strokePaint)
-            strokePaint.pathEffect = null
+        if (shape.customPaths.isNotEmpty()) {
+            for (sub in shape.customPaths) {
+                val p = Path()
+                var firstX = 0f
+                var firstY = 0f
+                var secondX = 0f
+                var secondY = 0f
+                var prevX = 0f
+                var prevY = 0f
+                var lastX = 0f
+                var lastY = 0f
+                var ptCount = 0
+
+                fun mx(nx: Float) = rect.left + nx * rect.width()
+                fun my(ny: Float) = rect.top + ny * rect.height()
+
+                for (cmd in sub.commands) {
+                    when (cmd) {
+                        is CustomPathCmd.MoveTo -> {
+                            val x = mx(cmd.x); val y = my(cmd.y)
+                            p.moveTo(x, y)
+                            if (ptCount == 0) { firstX = x; firstY = y; ptCount = 1 }
+                            prevX = x; prevY = y; lastX = x; lastY = y
+                        }
+                        is CustomPathCmd.LineTo -> {
+                            val x = mx(cmd.x); val y = my(cmd.y)
+                            p.lineTo(x, y)
+                            if (ptCount == 1) { secondX = x; secondY = y; ptCount = 2 }
+                            prevX = lastX; prevY = lastY; lastX = x; lastY = y
+                        }
+                        is CustomPathCmd.CubicTo -> {
+                            val x1 = mx(cmd.x1); val y1 = my(cmd.y1)
+                            val x2 = mx(cmd.x2); val y2 = my(cmd.y2)
+                            val x3 = mx(cmd.x3); val y3 = my(cmd.y3)
+                            p.cubicTo(x1, y1, x2, y2, x3, y3)
+                            if (ptCount == 1) { secondX = x1; secondY = y1; ptCount = 2 }
+                            prevX = x2; prevY = y2; lastX = x3; lastY = y3
+                        }
+                        is CustomPathCmd.QuadTo -> {
+                            val x1 = mx(cmd.x1); val y1 = my(cmd.y1)
+                            val x2 = mx(cmd.x2); val y2 = my(cmd.y2)
+                            p.quadTo(x1, y1, x2, y2)
+                            if (ptCount == 1) { secondX = x1; secondY = y1; ptCount = 2 }
+                            prevX = x1; prevY = y1; lastX = x2; lastY = y2
+                        }
+                        CustomPathCmd.Close -> p.close()
+                    }
+                }
+
+                if (sub.fillAllowed) {
+                    drawFillPath(p)
+                }
+                if (sub.strokeAllowed) {
+                    shape.stroke?.let { st ->
+                        strokePaint.color = st.color
+                        strokePaint.strokeWidth = (st.widthPt * slideWidth / slideWidthPt).coerceAtLeast(1.2f)
+                        strokePaint.strokeCap = Paint.Cap.ROUND
+                        strokePaint.strokeJoin = Paint.Join.ROUND
+                        strokePaint.pathEffect = if (st.dashed) DashPathEffect(floatArrayOf(12f, 8f), 0f) else null
+                        canvas.drawPath(p, strokePaint)
+                        strokePaint.pathEffect = null
+
+                        if (ptCount >= 2 && (shape.hasStartArrow || shape.hasEndArrow)) {
+                            val arrowSize = (strokePaint.strokeWidth * 4.5f).coerceIn(8f, 24f)
+                            if (shape.hasEndArrow) {
+                                drawArrowHead(canvas, prevX, prevY, lastX, lastY, arrowSize, st.color)
+                            }
+                            if (shape.hasStartArrow) {
+                                drawArrowHead(canvas, secondX, secondY, firstX, firstY, arrowSize, st.color)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            val path = buildGeometryPath(shape.geometry, rect)
+            drawFillPath(path)
+
+            shape.stroke?.let { st ->
+                strokePaint.color = st.color
+                strokePaint.strokeWidth = (st.widthPt * slideWidth / slideWidthPt).coerceAtLeast(1f)
+                strokePaint.pathEffect = if (st.dashed) DashPathEffect(floatArrayOf(12f, 8f), 0f) else null
+                canvas.drawPath(path, strokePaint)
+                strokePaint.pathEffect = null
+
+                if (shape.geometry == ShapeGeometry.LINE && (shape.hasStartArrow || shape.hasEndArrow)) {
+                    val arrowSize = (strokePaint.strokeWidth * 4.5f).coerceIn(8f, 24f)
+                    if (shape.hasEndArrow) {
+                        drawArrowHead(canvas, rect.left, rect.top, rect.right, rect.bottom, arrowSize, st.color)
+                    }
+                    if (shape.hasStartArrow) {
+                        drawArrowHead(canvas, rect.right, rect.bottom, rect.left, rect.top, arrowSize, st.color)
+                    }
+                }
+            }
         }
 
         shape.text?.let { richText ->
@@ -533,28 +650,41 @@ object SlideCanvasRenderer {
     private fun buildParagraphLayouts(
         richText: RichText,
         availW: Int,
-        ptScale: Float
+        slideWidthPx: Float,
+        ptScale: Float,
+        layoutPtScale: Float
     ): Pair<List<MeasuredParagraph>, Float> {
         val result = mutableListOf<MeasuredParagraph>()
         var totalHeight = 0f
 
         for (para in richText.paragraphs) {
-            val spcBef = para.spaceBeforePt * ptScale
-            val spcAft = para.spaceAfterPt * ptScale
+            val spcBef = para.spaceBeforePt * layoutPtScale
+            val spcAft = para.spaceAfterPt * layoutPtScale
 
             val ssb = SpannableStringBuilder()
-            val indentPx = (para.level * 14f * ptScale).roundToInt()
+            val indentPx = if (para.leftMarginPt > 0f && para.bullet.isNullOrEmpty()) {
+                (para.leftMarginPt * layoutPtScale).roundToInt()
+            } else {
+                (para.level * 14f * layoutPtScale).roundToInt()
+            }
 
-            if (!para.bullet.isNullOrEmpty() && para.runs.isNotEmpty()) {
+            val hasBullet = !para.bullet.isNullOrEmpty() && para.runs.isNotEmpty()
+            var bulletHangPx = 0
+            if (hasBullet) {
                 val firstRun = para.runs.first()
                 val start = ssb.length
-                ssb.append(para.bullet).append(" ")
+                ssb.append(para.bullet).append("  ")
                 val end = ssb.length
+                val bSizePx = (firstRun.fontSizePt * ptScale).roundToInt().coerceAtLeast(6)
+                bulletHangPx = (bSizePx * 1.15f).roundToInt()
                 ssb.setSpan(
-                    AbsoluteSizeSpan((firstRun.fontSizePt * ptScale).roundToInt().coerceAtLeast(6), false),
+                    AbsoluteSizeSpan(bSizePx, false),
                     start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
-                ssb.setSpan(ForegroundColorSpan(firstRun.color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(
+                    ForegroundColorSpan(para.bulletColor ?: firstRun.color),
+                    start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
             }
 
             for (run in para.runs) {
@@ -562,9 +692,21 @@ object SlideCanvasRenderer {
                 ssb.append(run.text)
                 val end = ssb.length
                 if (end > start) {
-                    val sizePx = (run.fontSizePt * ptScale).roundToInt().coerceAtLeast(6)
+                    val isSuper = run.baselinePercent > 5f
+                    val isSub = run.baselinePercent < -5f
+                    val baseSizePx = (run.fontSizePt * ptScale)
+                    val sizePx = (if (isSuper || isSub) baseSizePx * 0.66f else baseSizePx).roundToInt().coerceAtLeast(6)
                     ssb.setSpan(AbsoluteSizeSpan(sizePx, false), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     ssb.setSpan(ForegroundColorSpan(run.color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (isSuper) {
+                        ssb.setSpan(SuperscriptSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    } else if (isSub) {
+                        ssb.setSpan(SubscriptSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    val ff = run.fontFamily?.lowercase().orEmpty()
+                    if (ff.contains("times") || ff.contains("georgia") || ff.contains("cambria") || ff.contains("garamond") || ff.contains("serif")) {
+                        ssb.setSpan(TypefaceSpan("serif"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
                     val style = when {
                         run.bold && run.italic -> Typeface.BOLD_ITALIC
                         run.bold -> Typeface.BOLD
@@ -583,8 +725,35 @@ object SlideCanvasRenderer {
                 }
             }
 
+            if (hasBullet && bulletHangPx > 0 && ssb.isNotEmpty()) {
+                ssb.setSpan(
+                    LeadingMarginSpan.Standard(0, bulletHangPx),
+                    0, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+
+            // Apply exact PowerPoint tab stops (explicit <a:tabLst> + regular defTabSz = 1 inch = 72pt intervals)
+            if (ssb.contains('\t')) {
+                val tabPxList = mutableListOf<Int>()
+                for (tPt in para.tabStopsPt) {
+                    val px = (tPt * layoutPtScale).roundToInt()
+                    if (px > 0) tabPxList.add(px)
+                }
+                val stepPx = (para.defaultTabSizePt * layoutPtScale).roundToInt().coerceAtLeast(24)
+                val startAfter = tabPxList.lastOrNull() ?: 0
+                var nextTab = ((startAfter / stepPx) + 1) * stepPx
+                val maxTabX = maxOf(availW, slideWidthPx.roundToInt())
+                while (nextTab < maxTabX && tabPxList.size < 20) {
+                    tabPxList.add(nextTab)
+                    nextTab += stepPx
+                }
+                for (tabPx in tabPxList) {
+                    ssb.setSpan(TabStopSpan.Standard(tabPx), 0, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+
             if (ssb.isEmpty()) {
-                val emptyH = 8f * ptScale
+                val emptyH = para.emptyFontSizePt * ptScale * para.lineSpacingMultiplier
                 result.add(MeasuredParagraph(null, 0f, spcBef, 0f, emptyH))
                 totalHeight += spcBef + emptyH
                 continue
@@ -592,6 +761,7 @@ object SlideCanvasRenderer {
 
             val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize = 14f * ptScale
+                textScaleX = 0.93f
                 color = ColorUtil.DARK_TEXT
             }
             val align = when (para.alignment) {
@@ -599,7 +769,8 @@ object SlideCanvasRenderer {
                 TextAlign.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
                 else -> Layout.Alignment.ALIGN_NORMAL
             }
-            val paraWidth = (availW - indentPx).coerceAtLeast(16)
+            val baseParaW = (availW - indentPx).coerceAtLeast(16)
+            val paraWidth = if (!richText.wrapText) maxOf(baseParaW, slideWidthPx.roundToInt()) else baseParaW
             val sl = StaticLayout.Builder.obtain(ssb, 0, ssb.length, tp, paraWidth)
                 .setAlignment(align)
                 .setLineSpacing(0f, para.lineSpacingMultiplier)
@@ -629,18 +800,25 @@ object SlideCanvasRenderer {
         val availH = (rect.height() - padT - padB).coerceAtLeast(8f)
 
         // Exact typographic pt -> slide canvas px scale
-        var effectivePtScale = slideWidth / slideWidthPt
-        var (measured, totalHeight) = buildParagraphLayouts(richText, availW, effectivePtScale)
+        // Layout coordinates (tabs, margins) use true 1:1 pt scale; Android Noto/Roboto glyphs are ~12% larger
+        // than Windows PowerPoint Times New Roman / Calibri at the same nominal pt, so calibrate font scale by 0.88x.
+        val layoutPtScale = slideWidth / slideWidthPt
+        val baseFontPtScale = layoutPtScale * 0.88f
+        var effectivePtScale = baseFontPtScale
+        var (measured, totalHeight) = buildParagraphLayouts(richText, availW, slideWidth, effectivePtScale, layoutPtScale)
 
-        // Automatic shrink-to-fit if text overflows its bounding shape (prevents overlapping/clipping!)
-        var shrinkAttempts = 0
-        while (totalHeight > availH * 1.03f && shrinkAttempts < 3) {
-            val ratio = (availH / totalHeight).coerceIn(0.60f, 0.92f)
-            effectivePtScale *= ratio
-            val next = buildParagraphLayouts(richText, availW, effectivePtScale)
-            measured = next.first
-            totalHeight = next.second
-            shrinkAttempts++
+        // ONLY shrink-to-fit when the PPTX explicitly requests normAutofit (NOT spAutoFit or noAutofit!).
+        // In PowerPoint, spAutoFit / noAutofit textboxes keep their true font size and expand downward!
+        if (richText.autoFitMode == TextAutoFitMode.NORM_FIT) {
+            var shrinkAttempts = 0
+            while (totalHeight > availH * 1.05f && shrinkAttempts < 2) {
+                val ratio = (availH / totalHeight).coerceIn(0.75f, 0.94f)
+                effectivePtScale = (effectivePtScale * ratio).coerceAtLeast(baseFontPtScale * 0.65f)
+                val next = buildParagraphLayouts(richText, availW, slideWidth, effectivePtScale, layoutPtScale)
+                measured = next.first
+                totalHeight = next.second
+                shrinkAttempts++
+            }
         }
 
         val startY = when (richText.verticalAlign) {
@@ -650,7 +828,12 @@ object SlideCanvasRenderer {
         }
 
         val save = canvas.save()
-        canvas.clipRect(rect)
+        if (richText.autoFitMode == TextAutoFitMode.NORM_FIT) {
+            canvas.clipRect(rect)
+        } else {
+            // Allow spAutoFit / noAutofit textboxes to expand downward just like PowerPoint
+            canvas.clipRect(rect.left - 4f, rect.top - 4f, rect.right + 4f, maxOf(rect.bottom, startY + totalHeight + padB + 8f))
+        }
         var y = startY
         for (mp in measured) {
             y += mp.spaceBeforePx
@@ -740,6 +923,42 @@ object SlideCanvasRenderer {
                 path.lineTo(rect.right, headY)
                 path.lineTo(bodyR, headY)
                 path.lineTo(bodyR, rect.top)
+                path.close()
+            }
+            ShapeGeometry.UP_DOWN_ARROW -> {
+                val headH = min(rect.height() * 0.28f, rect.width() * 0.85f)
+                val topHeadY = rect.top + headH
+                val botHeadY = rect.bottom - headH
+                val bodyL = rect.left + rect.width() * 0.28f
+                val bodyR = rect.right - rect.width() * 0.28f
+                path.moveTo(rect.centerX(), rect.top)
+                path.lineTo(rect.right, topHeadY)
+                path.lineTo(bodyR, topHeadY)
+                path.lineTo(bodyR, botHeadY)
+                path.lineTo(rect.right, botHeadY)
+                path.lineTo(rect.centerX(), rect.bottom)
+                path.lineTo(rect.left, botHeadY)
+                path.lineTo(bodyL, botHeadY)
+                path.lineTo(bodyL, topHeadY)
+                path.lineTo(rect.left, topHeadY)
+                path.close()
+            }
+            ShapeGeometry.LEFT_RIGHT_ARROW -> {
+                val headW = min(rect.width() * 0.28f, rect.height() * 0.85f)
+                val leftHeadX = rect.left + headW
+                val rightHeadX = rect.right - headW
+                val bodyT = rect.top + rect.height() * 0.28f
+                val bodyB = rect.bottom - rect.height() * 0.28f
+                path.moveTo(rect.left, rect.centerY())
+                path.lineTo(leftHeadX, rect.top)
+                path.lineTo(leftHeadX, bodyT)
+                path.lineTo(rightHeadX, bodyT)
+                path.lineTo(rightHeadX, rect.top)
+                path.lineTo(rect.right, rect.centerY())
+                path.lineTo(rightHeadX, rect.bottom)
+                path.lineTo(rightHeadX, bodyB)
+                path.lineTo(leftHeadX, bodyB)
+                path.lineTo(leftHeadX, rect.bottom)
                 path.close()
             }
             ShapeGeometry.STAR -> {

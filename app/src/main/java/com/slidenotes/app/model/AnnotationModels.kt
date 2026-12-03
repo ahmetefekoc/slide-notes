@@ -44,6 +44,21 @@ enum class PageScrollMode {
 }
 
 @Serializable
+enum class ToolbarDockPosition {
+    TOP,
+    LEFT,
+    RIGHT
+}
+
+@Serializable
+enum class LibrarySortField {
+    DATE_MODIFIED,
+    TITLE,
+    FORMAT,
+    CUSTOM
+}
+
+@Serializable
 data class InsertedBlankPage(
     val position: Int,
     val template: PageTemplate = PageTemplate.BLANK
@@ -115,7 +130,9 @@ data class DocumentAnnotations(
     /** Portrait vs Landscape orientation for standalone NOTE notebooks */
     val noteOrientation: PageOrientation = PageOrientation.PORTRAIT,
     /** Per-document navigation mode: Paged (Next/Prev) vs Vertical Scroll */
-    val pageScrollMode: PageScrollMode = PageScrollMode.PAGED
+    val pageScrollMode: PageScrollMode = PageScrollMode.PAGED,
+    /** Persisted per-slide animation step progress (slideIndex -> completedStepCount) */
+    val animationProgressBySlide: Map<Int, Int> = emptyMap()
 )
 
 @Serializable

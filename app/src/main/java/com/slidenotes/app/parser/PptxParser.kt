@@ -28,7 +28,8 @@ object PptxParser {
         val color: Int? = null,
         val bold: Boolean? = null,
         val alignment: TextAlign? = null,
-        val bullet: String? = null
+        val bullet: String? = null,
+        val bulletColor: Int? = null
     )
 
     private data class MasterTextStyles(
@@ -314,10 +315,32 @@ object PptxParser {
         )
     }
 
+    private fun mapBulletSymbol(rawChar: String?, buFont: String?): String? {
+        if (rawChar.isNullOrEmpty()) return rawChar
+        val fontLower = buFont?.lowercase().orEmpty()
+        val isSymbolFont = fontLower.contains("wingding") ||
+            fontLower.contains("symbol") ||
+            fontLower.contains("webding") ||
+            fontLower.contains("zapf")
+        val ch = rawChar[0]
+        return when {
+            ch == '\uF0B7' || ch == '\u2022' -> "•"
+            ch == '\uF0A7' || ch == '§' -> "▪"
+            ch == '\uF06E' || (isSymbolFont && (ch == 'n' || ch == 'p')) -> "▪"
+            ch == '\uF071' || (isSymbolFont && (ch == 'q' || ch == 'o')) -> "▫"
+            ch == '\uF06C' || (isSymbolFont && ch == 'l') -> "•"
+            ch == '\uF076' || ch == '\uF075' || (isSymbolFont && (ch == 'v' || ch == 'u' || ch == 'w')) -> "◆"
+            ch == '\uF0D8' || (isSymbolFont && ch == 'Ø') -> "➢"
+            ch == '\uF0FC' || (isSymbolFont && ch == 'ü') -> "✓"
+            ch == '\uF0E0' || ch == '\uF0E8' || (isSymbolFont && (ch == 'à' || ch == 'è')) -> "➔"
+            ch in '\uF000'..'\uF0FF' -> "•"
+            else -> rawChar
+        }
+    }
+
     private fun parseLevelStyles(container: Element, theme: Map<String, Int>): Map<Int, LevelStyle> {
         val map = mutableMapOf<Int, LevelStyle>()
-        for (lvl in 1..9) {
-            val pPr = firstChild(container, "lvl${lvl}pPr") ?: continue
+        fun parsePPr(pPr: Element): LevelStyle {
             val defRPr = firstChild(pPr, "defRPr")
             val sz = defRPr?.getAttribute("sz")?.toFloatOrNull()?.div(100f)
             val color = defRPr?.let { firstChild(it, "solidFill") }?.let { parseColorNode(it, theme) }
@@ -329,11 +352,18 @@ object PptxParser {
                 "l" -> TextAlign.LEFT
                 else -> null
             }
+            val buFont = firstChild(pPr, "buFont")?.getAttribute("typeface")
             val bullet = when {
                 firstChild(pPr, "buNone") != null -> ""
-                else -> firstChild(pPr, "buChar")?.getAttribute("char")
+                else -> mapBulletSymbol(firstChild(pPr, "buChar")?.getAttribute("char"), buFont)
             }
-            map[lvl - 1] = LevelStyle(sz, color, bold, algn, bullet)
+            val bulletColor = firstChild(pPr, "buClr")?.let { parseColorNode(it, theme) }
+            return LevelStyle(sz, color, bold, algn, bullet, bulletColor)
+        }
+        firstChild(container, "defPPr")?.let { map[0] = parsePPr(it) }
+        for (lvl in 1..9) {
+            val pPr = firstChild(container, "lvl${lvl}pPr") ?: continue
+            map[lvl - 1] = parsePPr(pPr)
         }
         return map
     }
@@ -557,7 +587,27 @@ object PptxParser {
             parentTransform
         }
 
-        parseShapeTree(grpSp, slideW, slideH, nextTransform, rels, theme, placeholders, txStyles, skipPlaceholders, out)
+        val grpId = firstChild(grpSp, "nvGrpSpPr")
+            ?.let { firstChild(it, "cNvPr") }
+            ?.getAttribute("id")
+            ?.ifBlank { null }
+
+        val grpChildren = mutableListOf<SlideElement>()
+        parseShapeTree(grpSp, slideW, slideH, nextTransform, rels, theme, placeholders, txStyles, skipPlaceholders, grpChildren)
+        if (grpId != null) {
+            for (el in grpChildren) {
+                out.add(addGroupId(el, grpId))
+            }
+        } else {
+            out.addAll(grpChildren)
+        }
+    }
+
+    private fun addGroupId(el: SlideElement, grpId: String): SlideElement = when (el) {
+        is SlideElement.Shape -> el.copy(groupIds = el.groupIds + grpId)
+        is SlideElement.Image -> el.copy(groupIds = el.groupIds + grpId)
+        is SlideElement.Connector -> el.copy(groupIds = el.groupIds + grpId)
+        is SlideElement.Table -> el.copy(groupIds = el.groupIds + grpId)
     }
 
     private fun parseShape(
@@ -597,6 +647,18 @@ object PptxParser {
 
         val prstGeom = spPr?.let { firstChild(it, "prstGeom") }?.getAttribute("prst")
         val geometry = mapGeometry(prstGeom)
+        val extNode = xfrm?.let { firstChild(it, "ext") }
+        val shapeWemu = (extNode?.getAttribute("cx")?.toFloatOrNull() ?: (rect.width * slideW)).coerceAtLeast(1f)
+        val shapeHemu = (extNode?.getAttribute("cy")?.toFloatOrNull() ?: (rect.height * slideH)).coerceAtLeast(1f)
+        val customPaths = spPr?.let { firstChild(it, "custGeom") }
+            ?.let { parseCustomGeometry(it, shapeWemu, shapeHemu) }
+            .orEmpty()
+
+        val lnNode = spPr?.let { firstChild(it, "ln") }
+        val hasStartArrow = lnNode?.let { firstChild(it, "headEnd")?.getAttribute("type") }
+            ?.let { it.isNotBlank() && it != "none" } ?: false
+        val hasEndArrow = lnNode?.let { firstChild(it, "tailEnd")?.getAttribute("type") }
+            ?.let { it.isNotBlank() && it != "none" } ?: false
 
         var fill = spPr?.let { parseFillStyle(it, rels, theme) } ?: FillStyle.None
         var stroke = spPr?.let { parseStrokeStyle(it, theme) }
@@ -678,8 +740,79 @@ object PptxParser {
             fill = fill,
             stroke = stroke,
             text = richText,
-            placeholderType = phType
+            placeholderType = phType,
+            customPaths = customPaths,
+            hasStartArrow = hasStartArrow,
+            hasEndArrow = hasEndArrow
         )
+    }
+
+    private fun parseCustomGeometry(
+        custGeom: Element,
+        fallbackW: Float,
+        fallbackH: Float
+    ): List<CustomSubPath> {
+        val pathLst = firstChild(custGeom, "pathLst") ?: return emptyList()
+        val result = mutableListOf<CustomSubPath>()
+        for (pathEl in childElements(pathLst, "path")) {
+            val pw = pathEl.getAttribute("w").toFloatOrNull()?.takeIf { it > 0f } ?: fallbackW
+            val ph = pathEl.getAttribute("h").toFloatOrNull()?.takeIf { it > 0f } ?: fallbackH
+            val fillAttr = pathEl.getAttribute("fill")
+            val strokeAttr = pathEl.getAttribute("stroke")
+            val fillAllowed = fillAttr != "none"
+            val strokeAllowed = strokeAttr != "0" && strokeAttr != "false"
+
+            val cmds = mutableListOf<CustomPathCmd>()
+            for (cmdEl in childElements(pathEl)) {
+                when (cmdEl.localName) {
+                    "moveTo" -> {
+                        val pt = firstChild(cmdEl, "pt") ?: continue
+                        val x = (pt.getAttribute("x").toFloatOrNull() ?: 0f) / pw
+                        val y = (pt.getAttribute("y").toFloatOrNull() ?: 0f) / ph
+                        cmds.add(CustomPathCmd.MoveTo(x, y))
+                    }
+                    "lnTo" -> {
+                        val pt = firstChild(cmdEl, "pt") ?: continue
+                        val x = (pt.getAttribute("x").toFloatOrNull() ?: 0f) / pw
+                        val y = (pt.getAttribute("y").toFloatOrNull() ?: 0f) / ph
+                        cmds.add(CustomPathCmd.LineTo(x, y))
+                    }
+                    "cubicBezTo" -> {
+                        val pts = childElements(cmdEl, "pt")
+                        if (pts.size >= 3) {
+                            cmds.add(
+                                CustomPathCmd.CubicTo(
+                                    x1 = (pts[0].getAttribute("x").toFloatOrNull() ?: 0f) / pw,
+                                    y1 = (pts[0].getAttribute("y").toFloatOrNull() ?: 0f) / ph,
+                                    x2 = (pts[1].getAttribute("x").toFloatOrNull() ?: 0f) / pw,
+                                    y2 = (pts[1].getAttribute("y").toFloatOrNull() ?: 0f) / ph,
+                                    x3 = (pts[2].getAttribute("x").toFloatOrNull() ?: 0f) / pw,
+                                    y3 = (pts[2].getAttribute("y").toFloatOrNull() ?: 0f) / ph
+                                )
+                            )
+                        }
+                    }
+                    "quadBezTo" -> {
+                        val pts = childElements(cmdEl, "pt")
+                        if (pts.size >= 2) {
+                            cmds.add(
+                                CustomPathCmd.QuadTo(
+                                    x1 = (pts[0].getAttribute("x").toFloatOrNull() ?: 0f) / pw,
+                                    y1 = (pts[0].getAttribute("y").toFloatOrNull() ?: 0f) / ph,
+                                    x2 = (pts[1].getAttribute("x").toFloatOrNull() ?: 0f) / pw,
+                                    y2 = (pts[1].getAttribute("y").toFloatOrNull() ?: 0f) / ph
+                                )
+                            )
+                        }
+                    }
+                    "close" -> cmds.add(CustomPathCmd.Close)
+                }
+            }
+            if (cmds.isNotEmpty()) {
+                result.add(CustomSubPath(cmds, fillAllowed, strokeAllowed))
+            }
+        }
+        return result
     }
 
     private fun parsePicture(
@@ -855,6 +988,12 @@ object PptxParser {
         val padB = (bodyPr?.getAttribute("bIns")?.toFloatOrNull() ?: 45720f) / slideW
 
         val normAutofit = bodyPr?.let { firstChild(it, "normAutofit") }
+        val spAutoFit = bodyPr?.let { firstChild(it, "spAutoFit") }
+        val autoFitMode = when {
+            spAutoFit != null -> TextAutoFitMode.SHAPE_FIT
+            normAutofit != null -> TextAutoFitMode.NORM_FIT
+            else -> TextAutoFitMode.NONE
+        }
         val fontScale = (normAutofit?.getAttribute("fontScale")?.toFloatOrNull()?.div(100000f) ?: 1f)
             .coerceIn(0.45f, 1f)
         val wrapText = bodyPr?.getAttribute("wrap") != "none"
@@ -880,7 +1019,8 @@ object PptxParser {
             }
 
             val hasBuNone = pPr?.let { firstChild(it, "buNone") } != null
-            val buChar = pPr?.let { firstChild(it, "buChar")?.getAttribute("char") }
+            val buFont = pPr?.let { firstChild(it, "buFont")?.getAttribute("typeface") }
+            val buChar = mapBulletSymbol(pPr?.let { firstChild(it, "buChar")?.getAttribute("char") }, buFont)
             val buAutoNum = pPr?.let { firstChild(it, "buAutoNum") }
             val inheritedBullet = (sLvl?.bullet ?: lLvl?.bullet ?: mLvl?.bullet)?.takeIf { it.isNotEmpty() }
             val bullet = when {
@@ -889,10 +1029,25 @@ object PptxParser {
                 buAutoNum != null -> "${autoNumCounter++}."
                 else -> inheritedBullet
             }
+            val bulletColor = pPr?.let { firstChild(it, "buClr") }?.let { parseColorNode(it, theme) }
+                ?: sLvl?.bulletColor
+                ?: lLvl?.bulletColor
+                ?: mLvl?.bulletColor
 
             val spcBefPt = pPr?.let { firstChild(it, "spcBef") }?.let { firstChild(it, "spcPts")?.getAttribute("val")?.toFloatOrNull()?.div(100f) } ?: 0f
             val spcAftPt = pPr?.let { firstChild(it, "spcAft") }?.let { firstChild(it, "spcPts")?.getAttribute("val")?.toFloatOrNull()?.div(100f) } ?: 2f
-            val lnSpcPct = pPr?.let { firstChild(it, "lnSpc") }?.let { firstChild(it, "spcPct")?.getAttribute("val")?.toFloatOrNull()?.div(100000f) } ?: 1.12f
+            val lnSpcPct = pPr?.let { firstChild(it, "lnSpc") }?.let { firstChild(it, "spcPct")?.getAttribute("val")?.toFloatOrNull()?.div(100000f) } ?: 1.10f
+            val leftMarginPt = (pPr?.getAttribute("marL")?.toFloatOrNull()?.div(EMU_PER_POINT) ?: 0f).coerceIn(0f, 360f)
+            val defTabSzPt = (pPr?.getAttribute("defTabSz")?.toFloatOrNull()?.div(EMU_PER_POINT) ?: 72f).coerceIn(18f, 216f)
+            val tabStopsPt = pPr?.let { firstChild(it, "tabLst") }
+                ?.let { tabLst ->
+                    childElements(tabLst, "tab").mapNotNull { tab ->
+                        tab.getAttribute("pos").toFloatOrNull()?.div(EMU_PER_POINT)?.takeIf { it > 0f }
+                    }.sorted()
+                }.orEmpty()
+            val endParaRPr = firstChild(p, "endParaRPr")
+            val emptyFontSizePt = ((endParaRPr?.getAttribute("sz")?.toFloatOrNull()?.div(100f))
+                ?: sLvl?.fontSizePt ?: lLvl?.fontSizePt ?: mLvl?.fontSizePt ?: fallbackFontPt) * fontScale
 
             val defRPr = pPr?.let { firstChild(it, "defRPr") }
             val pFontPt = (defRPr?.getAttribute("sz")?.toFloatOrNull()?.div(100f))
@@ -928,6 +1083,7 @@ object PptxParser {
                             val runColor = rPr?.let { firstChild(it, "solidFill") }?.let { parseColorNode(it, theme) }
                                 ?: pColor
                             val fontFamily = rPr?.let { firstChild(it, "latin")?.getAttribute("typeface") }
+                            val baselinePct = rPr?.getAttribute("baseline")?.toFloatOrNull()?.div(1000f) ?: 0f
                             runs.add(
                                 TextRun(
                                     text = text,
@@ -937,13 +1093,17 @@ object PptxParser {
                                     italic = italic,
                                     underline = underline,
                                     strikethrough = strike,
-                                    fontFamily = fontFamily
+                                    fontFamily = fontFamily,
+                                    baselinePercent = baselinePct
                                 )
                             )
                         }
                     }
                     "br" -> {
                         runs.add(TextRun(text = "\n", fontSizePt = pFontPt * fontScale, color = pColor))
+                    }
+                    "tab" -> {
+                        runs.add(TextRun(text = "\t", fontSizePt = pFontPt * fontScale, color = pColor))
                     }
                 }
             }
@@ -953,10 +1113,15 @@ object PptxParser {
                     runs = runs,
                     alignment = algn,
                     bullet = bullet,
+                    bulletColor = bulletColor,
                     level = level,
                     spaceBeforePt = spcBefPt,
                     spaceAfterPt = spcAftPt,
-                    lineSpacingMultiplier = lnSpcPct.coerceIn(0.9f, 2.0f)
+                    lineSpacingMultiplier = lnSpcPct.coerceIn(0.9f, 2.0f),
+                    leftMarginPt = leftMarginPt,
+                    defaultTabSizePt = defTabSzPt,
+                    tabStopsPt = tabStopsPt,
+                    emptyFontSizePt = emptyFontSizePt.coerceIn(8f, 64f)
                 )
             )
         }
@@ -969,7 +1134,8 @@ object PptxParser {
             paddingRightRatio = padR.coerceIn(0f, 0.08f),
             paddingBottomRatio = padB.coerceIn(0f, 0.08f),
             fontScale = fontScale,
-            wrapText = wrapText
+            wrapText = wrapText,
+            autoFitMode = autoFitMode
         )
     }
 
@@ -1009,7 +1175,7 @@ object PptxParser {
             val animClass = when (presetClass) {
                 "entr" -> AnimationClass.ENTRANCE
                 "exit" -> AnimationClass.EXIT
-                "emph" -> AnimationClass.EMPHASIS
+                "emph", "path" -> AnimationClass.EMPHASIS
                 else -> continue
             }
 
@@ -1018,20 +1184,22 @@ object PptxParser {
             val durMs = cTn.getAttribute("dur").toIntOrNull()?.coerceIn(150, 2500) ?: 450
 
             val parentPar = cTn.parentNode as? Element ?: cTn
-            val spTgt = firstDescendant(parentPar, "spTgt") ?: continue
-            val spid = spTgt.getAttribute("spid")
-            if (spid.isBlank()) continue
-
+            val spTgts = allDescendants(parentPar, "spTgt")
+            if (spTgts.isEmpty()) continue
             val (type, direction) = mapPresetAnimation(animClass, presetId, presetSubtype)
-            out.add(
-                AnimationEffect(
-                    targetElementId = spid,
-                    animClass = animClass,
-                    type = type,
-                    direction = direction,
-                    durationMs = durMs
+            for (spTgt in spTgts) {
+                val spid = spTgt.getAttribute("spid")
+                if (spid.isBlank()) continue
+                out.add(
+                    AnimationEffect(
+                        targetElementId = spid,
+                        animClass = animClass,
+                        type = type,
+                        direction = direction,
+                        durationMs = durMs
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -1224,6 +1392,8 @@ object PptxParser {
         "leftArrow" -> ShapeGeometry.LEFT_ARROW
         "upArrow" -> ShapeGeometry.UP_ARROW
         "downArrow" -> ShapeGeometry.DOWN_ARROW
+        "upDownArrow" -> ShapeGeometry.UP_DOWN_ARROW
+        "leftRightArrow" -> ShapeGeometry.LEFT_RIGHT_ARROW
         "diamond", "flowChartDecision" -> ShapeGeometry.DIAMOND
         "star5", "star4", "star6" -> ShapeGeometry.STAR
         "line", "straightConnector1", "lineInv" -> ShapeGeometry.LINE
