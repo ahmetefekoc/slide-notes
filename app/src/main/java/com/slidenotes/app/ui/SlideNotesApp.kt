@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FloatExponentialDecaySpec
@@ -70,6 +71,8 @@ import com.slidenotes.app.parser.PresentationLoader
 import com.slidenotes.app.renderer.SlideBitmapCache
 import com.slidenotes.app.renderer.SlideCanvasRenderer
 import com.slidenotes.app.storage.AnnotationStore
+import com.slidenotes.app.sync.DriveAuthOutcome
+import com.slidenotes.app.sync.GoogleDriveSyncManager
 import com.slidenotes.app.update.UpdateChecker
 import com.slidenotes.app.update.UpdateInfo
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +80,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 // Dynamic Samsung Notes One UI Light / Dark Palette
@@ -173,11 +179,122 @@ fun SlideNotesApp(incomingUri: Uri?) {
     var customDocOrder by remember { mutableStateOf(store.getCustomDocOrder()) }
     var availableUpdate by remember { mutableStateOf<UpdateInfo?>(null) }
 
-    // Check GitHub Releases asynchronously on startup (silent if offline; optional update!)
+    // Google Drive Sync state
+    var driveConnected by remember { mutableStateOf(store.isDriveConnected()) }
+    var driveAutoSync by remember { mutableStateOf(store.isDriveAutoSyncEnabled()) }
+    var lastDriveSyncMs by remember { mutableLongStateOf(store.getLastDriveSyncEpochMs()) }
+    var driveSyncing by remember { mutableStateOf(false) }
+    var driveStatusMsg by remember { mutableStateOf<String?>(null) }
+    var showDriveDialog by remember { mutableStateOf(false) }
+    var pendingDriveAction by remember { mutableStateOf<String?>(null) }
+
+    fun executeDriveWithToken(action: String, token: String) {
+        scope.launch {
+            driveSyncing = true
+            driveStatusMsg = if (action == "DOWNLOAD") "Drive'dan indiriliyor..." else "Drive'a yedekleniyor..."
+            try {
+                when (action) {
+                    "UPLOAD" -> {
+                        val zipBytes = withContext(Dispatchers.IO) { store.exportBackupZipBytes() }
+                        val res = GoogleDriveSyncManager.uploadBackup(token, zipBytes)
+                        res.onSuccess { msg ->
+                            val now = System.currentTimeMillis()
+                            lastDriveSyncMs = now
+                            store.setLastDriveSyncEpochMs(now)
+                            driveStatusMsg = msg
+                        }.onFailure { err ->
+                            driveStatusMsg = "Hata: ${err.localizedMessage ?: "Yüklenemedi"}"
+                        }
+                    }
+                    "DOWNLOAD" -> {
+                        val res = GoogleDriveSyncManager.downloadBackup(token)
+                        res.onSuccess { bytes ->
+                            if (bytes == null) {
+                                driveStatusMsg = "Google Drive'da henüz yedek bulunamadı."
+                            } else {
+                                val count = withContext(Dispatchers.IO) { store.importBackupZipBytes(bytes) }
+                                val now = System.currentTimeMillis()
+                                lastDriveSyncMs = now
+                                store.setLastDriveSyncEpochMs(now)
+                                recentDocs = store.loadRecentDocuments()
+                                folders = store.loadFolders()
+                                librarySortField = store.getLibrarySortField()
+                                librarySortAscending = store.isLibrarySortAscending()
+                                customFolderOrder = store.getCustomFolderOrder()
+                                customDocOrder = store.getCustomDocOrder()
+                                driveStatusMsg = "Google Drive'dan geri yüklendi ($count öğe)."
+                            }
+                        }.onFailure { err ->
+                            driveStatusMsg = "Hata: ${err.localizedMessage ?: "İndirilemedi"}"
+                        }
+                    }
+                    else -> {
+                        driveStatusMsg = "Google Drive bağlı!"
+                    }
+                }
+            } finally {
+                driveSyncing = false
+            }
+        }
+    }
+
+    val driveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val token = GoogleDriveSyncManager.extractTokenFromActivityResult(context, result.data)
+        val act = pendingDriveAction ?: "UPLOAD"
+        pendingDriveAction = null
+        if (token != null) {
+            driveConnected = true
+            store.setDriveConnected(true)
+            executeDriveWithToken(act, token)
+        } else {
+            driveSyncing = false
+            driveStatusMsg = "Google Drive izni iptal edildi."
+        }
+    }
+
+    fun triggerDriveAction(action: String) {
+        if (driveSyncing) return
+        scope.launch {
+            driveSyncing = true
+            driveStatusMsg = "Google hesabı doğrulanıyor..."
+            when (val outcome = GoogleDriveSyncManager.requestAuthorization(context)) {
+                is DriveAuthOutcome.Authorized -> {
+                    driveConnected = true
+                    store.setDriveConnected(true)
+                    executeDriveWithToken(action, outcome.accessToken)
+                }
+                is DriveAuthOutcome.NeedsConsent -> {
+                    pendingDriveAction = action
+                    driveSyncing = false
+                    try {
+                        driveConsentLauncher.launch(
+                            IntentSenderRequest.Builder(outcome.pendingIntent).build()
+                        )
+                    } catch (e: Exception) {
+                        driveStatusMsg = "İzin ekranı açılamadı: ${e.localizedMessage}"
+                    }
+                }
+                is DriveAuthOutcome.Error -> {
+                    driveSyncing = false
+                    driveStatusMsg = outcome.message
+                }
+            }
+        }
+    }
+
+    // Check GitHub Releases & silent Google Drive Auto-Sync on startup
     LaunchedEffect(Unit) {
         val update = UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
         if (update != null && update.latestTag != store.getSkippedUpdateTag()) {
             availableUpdate = update
+        }
+        if (driveConnected && driveAutoSync) {
+            val outcome = GoogleDriveSyncManager.requestAuthorization(context)
+            if (outcome is DriveAuthOutcome.Authorized) {
+                executeDriveWithToken("UPLOAD", outcome.accessToken)
+            }
         }
     }
 
@@ -484,7 +601,10 @@ fun SlideNotesApp(incomingUri: Uri?) {
                         onUpdateCustomDocOrder = { order ->
                             customDocOrder = order
                             store.setCustomDocOrder(order)
-                        }
+                        },
+                        driveConnected = driveConnected,
+                        driveSyncing = driveSyncing,
+                        onOpenDriveSync = { showDriveDialog = true }
                     )
                 } else {
                     key(activePres.id) {
@@ -507,6 +627,128 @@ fun SlideNotesApp(incomingUri: Uri?) {
                         )
                     }
                 }
+            }
+
+            if (showDriveDialog) {
+                val lastSyncText = remember(lastDriveSyncMs) {
+                    if (lastDriveSyncMs <= 0L) "Henüz eşitlenmedi"
+                    else SimpleDateFormat("dd MMM yyyy HH:mm", Locale("tr", "TR")).format(Date(lastDriveSyncMs))
+                }
+                AlertDialog(
+                    onDismissRequest = { if (!driveSyncing) showDriveDialog = false },
+                    icon = {
+                        Icon(
+                            if (driveConnected) Icons.Default.CloudDone else Icons.Default.CloudQueue,
+                            contentDescription = null,
+                            tint = palette.accentBlue
+                        )
+                    },
+                    title = { Text("Google Drive Eşitleme", fontWeight = FontWeight.SemiBold, fontSize = 18.sp) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = if (driveConnected) "Durum: Bağlı" else "Durum: Bağlı değil",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                color = if (driveConnected) Color(0xFF16A34A) else palette.textSecondary
+                            )
+                            Text(
+                                text = "Son eşitleme: $lastSyncText",
+                                fontSize = 12.sp,
+                                color = palette.textSecondary
+                            )
+                            Text(
+                                text = "Tüm klasörler, çizimler, eklenen görseller, animasyon ilerlemeleri ve ayarlar Drive'daki \"SlideNotes Backup\" klasörüne eşitlenir.",
+                                fontSize = 12.sp,
+                                color = palette.textSecondary
+                            )
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Açılışta otomatik eşitle", fontSize = 13.sp, color = palette.textPrimary)
+                                Switch(
+                                    checked = driveAutoSync,
+                                    onCheckedChange = { enabled ->
+                                        driveAutoSync = enabled
+                                        store.setDriveAutoSyncEnabled(enabled)
+                                    }
+                                )
+                            }
+
+                            if (driveSyncing) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Text(driveStatusMsg ?: "Eşitleniyor...", fontSize = 12.sp, color = palette.accentBlue)
+                                }
+                            } else if (!driveStatusMsg.isNullOrBlank()) {
+                                Surface(
+                                    color = palette.appBg,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, palette.hairline),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = driveStatusMsg!!,
+                                        fontSize = 12.sp,
+                                        color = palette.textPrimary,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = palette.hairline)
+
+                            Button(
+                                onClick = { triggerDriveAction("UPLOAD") },
+                                enabled = !driveSyncing,
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (driveConnected) "Drive'a Şimdi Yedekle" else "Google ile Bağlan ve Yedekle")
+                            }
+
+                            OutlinedButton(
+                                onClick = { triggerDriveAction("DOWNLOAD") },
+                                enabled = !driveSyncing,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Drive'dan Geri Yükle")
+                            }
+
+                            if (driveConnected) {
+                                TextButton(
+                                    onClick = {
+                                        driveConnected = false
+                                        store.setDriveConnected(false)
+                                        driveStatusMsg = "Google Drive bağlantısı kesildi."
+                                    },
+                                    enabled = !driveSyncing,
+                                    modifier = Modifier.align(Alignment.End)
+                                ) {
+                                    Text("Bağlantıyı Kes", color = Color(0xFFDC2626), fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = { showDriveDialog = false },
+                            enabled = !driveSyncing
+                        ) {
+                            Text("Kapat")
+                        }
+                    }
+                )
             }
 
             availableUpdate?.let { info ->

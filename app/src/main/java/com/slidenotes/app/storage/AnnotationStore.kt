@@ -5,9 +5,14 @@ import android.graphics.Bitmap
 import com.slidenotes.app.model.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 /**
  * Persists per-slide ink annotations, page templates, nested folders, cover thumbnails,
@@ -144,6 +149,139 @@ class AnnotationStore(context: Context) {
 
     fun setSkippedUpdateTag(tag: String) {
         prefs.edit().putString("skipped_update_tag", tag).apply()
+    }
+
+    // ─── GOOGLE DRIVE SYNC PREFERENCES & FULL BACKUP ZIP ─────────────
+
+    fun isDriveConnected(): Boolean = prefs.getBoolean("drive_connected", false)
+    fun setDriveConnected(connected: Boolean) = prefs.edit().putBoolean("drive_connected", connected).apply()
+
+    fun isDriveAutoSyncEnabled(): Boolean = prefs.getBoolean("drive_auto_sync", true)
+    fun setDriveAutoSyncEnabled(enabled: Boolean) = prefs.edit().putBoolean("drive_auto_sync", enabled).apply()
+
+    fun getLastDriveSyncEpochMs(): Long = prefs.getLong("drive_last_sync_ms", 0L)
+    fun setLastDriveSyncEpochMs(ts: Long) = prefs.edit().putLong("drive_last_sync_ms", ts).apply()
+
+    /**
+     * Packages all local SlideNotes data (folders, recent docs, annotations, user images,
+     * thumbnails, and user preferences) into a single ZIP archive for Google Drive sync.
+     */
+    fun exportBackupZipBytes(): ByteArray {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            fun addFile(entryName: String, file: File) {
+                if (!file.exists() || !file.isFile) return
+                zos.putNextEntry(ZipEntry(entryName))
+                file.inputStream().use { it.copyTo(zos) }
+                zos.closeEntry()
+            }
+            addFile("recent_documents.json", recentFile)
+            addFile("folders.json", foldersFile)
+
+            annotationsDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".json")) {
+                    addFile("annotations/${f.name}", f)
+                }
+            }
+            userImagesDir.listFiles()?.forEach { f ->
+                if (f.isFile) {
+                    addFile("user_images/${f.name}", f)
+                }
+            }
+            docThumbsDir.listFiles()?.forEach { f ->
+                if (f.isFile) {
+                    addFile("doc_thumbs/${f.name}", f)
+                }
+            }
+
+            // Export relevant preferences as a JSON map
+            val prefsMap = LinkedHashMap<String, String>()
+            prefs.all.forEach { (k, v) ->
+                if (v != null && !k.startsWith("drive_")) {
+                    val typed = when (v) {
+                        is Boolean -> "B:$v"
+                        is Int -> "I:$v"
+                        is Long -> "L:$v"
+                        is String -> "S:$v"
+                        else -> null
+                    }
+                    if (typed != null) prefsMap[k] = typed
+                }
+            }
+            zos.putNextEntry(ZipEntry("prefs.json"))
+            zos.write(json.encodeToString(prefsMap).toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        return baos.toByteArray()
+    }
+
+    /**
+     * Restores all folders, recent documents, annotations, user images, thumbnails,
+     * and preferences from a Google Drive backup ZIP archive.
+     */
+    fun importBackupZipBytes(zipBytes: ByteArray): Int {
+        var restoredCount = 0
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val name = entry.name.replace('\\', '/').trimStart('/')
+                    if (!name.contains("..")) {
+                        val data = zis.readBytes()
+                        when {
+                            name == "recent_documents.json" -> {
+                                recentFile.writeBytes(data)
+                                restoredCount++
+                            }
+                            name == "folders.json" -> {
+                                foldersFile.writeBytes(data)
+                                restoredCount++
+                            }
+                            name == "prefs.json" -> {
+                                try {
+                                    val prefsMap = json.decodeFromString<Map<String, String>>(String(data, Charsets.UTF_8))
+                                    val editor = prefs.edit()
+                                    prefsMap.forEach { (k, rawVal) ->
+                                        when {
+                                            rawVal.startsWith("B:") -> editor.putBoolean(k, rawVal.substring(2).toBoolean())
+                                            rawVal.startsWith("I:") -> rawVal.substring(2).toIntOrNull()?.let { editor.putInt(k, it) }
+                                            rawVal.startsWith("L:") -> rawVal.substring(2).toLongOrNull()?.let { editor.putLong(k, it) }
+                                            rawVal.startsWith("S:") -> editor.putString(k, rawVal.substring(2))
+                                        }
+                                    }
+                                    editor.apply()
+                                } catch (_: Exception) {
+                                }
+                            }
+                            name.startsWith("annotations/") -> {
+                                val fileName = name.removePrefix("annotations/").substringAfterLast('/')
+                                if (fileName.isNotBlank()) {
+                                    File(annotationsDir, fileName).writeBytes(data)
+                                    restoredCount++
+                                }
+                            }
+                            name.startsWith("user_images/") -> {
+                                val fileName = name.removePrefix("user_images/").substringAfterLast('/')
+                                if (fileName.isNotBlank()) {
+                                    File(userImagesDir, fileName).writeBytes(data)
+                                    restoredCount++
+                                }
+                            }
+                            name.startsWith("doc_thumbs/") -> {
+                                val fileName = name.removePrefix("doc_thumbs/").substringAfterLast('/')
+                                if (fileName.isNotBlank()) {
+                                    File(docThumbsDir, fileName).writeBytes(data)
+                                    restoredCount++
+                                }
+                            }
+                        }
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        return restoredCount
     }
 
     fun saveDocumentThumbnail(documentId: String, bitmap: Bitmap): String? {

@@ -101,7 +101,10 @@ fun HomeLibraryScreen(
     customDocOrder: List<String> = emptyList(),
     onChangeSort: (LibrarySortField, Boolean) -> Unit = { _, _ -> },
     onUpdateCustomFolderOrder: (List<String>) -> Unit = {},
-    onUpdateCustomDocOrder: (List<String>) -> Unit = {}
+    onUpdateCustomDocOrder: (List<String>) -> Unit = {},
+    driveConnected: Boolean = false,
+    driveSyncing: Boolean = false,
+    onOpenDriveSync: () -> Unit = {}
 ) {
     val palette = LocalUiPalette.current
     var showTrashView by remember { mutableStateOf(false) }
@@ -386,6 +389,21 @@ fun HomeLibraryScreen(
                             }
                             IconButton(onClick = { showCreateFolderDialog = true }) {
                                 Icon(Icons.Default.CreateNewFolder, contentDescription = "Klasör Oluştur", tint = palette.textSecondary)
+                            }
+                            IconButton(onClick = onOpenDriveSync) {
+                                if (driveSyncing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = palette.accentBlue
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (driveConnected) Icons.Default.CloudDone else Icons.Default.CloudQueue,
+                                        contentDescription = "Google Drive Eşitleme",
+                                        tint = if (driveConnected) palette.accentBlue else palette.textSecondary
+                                    )
+                                }
                             }
                             IconButton(onClick = { showSortDialog = true }) {
                                 Icon(
