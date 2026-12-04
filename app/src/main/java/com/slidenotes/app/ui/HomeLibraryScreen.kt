@@ -219,9 +219,17 @@ fun HomeLibraryScreen(
         }
     }
 
+    // Clear stale drop-target bounds whenever the current folder or visible folder list changes
+    LaunchedEffect(selectedFolderId, showTrashView, childFolders) {
+        dropTargets.clear()
+        hoveredTargetKey = null
+    }
+
     fun updateHoverTarget(rootPos: Offset) {
+        val visibleIds = childFolders.mapTo(HashSet()) { it.id }
         val hit = dropTargets.entries.firstOrNull { (key, rect) ->
-            key != draggedItem?.id && rect.contains(rootPos)
+            val isVisibleTarget = (key == "__PARENT__" && activeFolder != null) || key in visibleIds
+            isVisibleTarget && key != draggedItem?.id && rect.contains(rootPos)
         }?.key
         hoveredTargetKey = hit
     }
