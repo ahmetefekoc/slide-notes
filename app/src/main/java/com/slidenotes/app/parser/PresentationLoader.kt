@@ -35,9 +35,10 @@ object PresentationLoader {
         sourceUri: String,
         pdfCacheDir: File? = null,
         existingPdfFile: File? = null,
-        overrideTitle: String? = null
+        overrideTitle: String? = null,
+        overrideDocumentId: String? = null
     ): Presentation {
-        val docId = sha256Short(bytes)
+        val docId = overrideDocumentId?.takeIf { it.isNotBlank() } ?: sha256Short(bytes)
         val cleanTitle = overrideTitle?.takeIf { it.isNotBlank() }
             ?: fileName.substringBeforeLast('.').ifBlank { "Belge" }
 
@@ -65,7 +66,8 @@ object PresentationLoader {
         file: File,
         displayTitle: String,
         sourceUri: String,
-        pdfCacheDir: File? = null
+        pdfCacheDir: File? = null,
+        overrideDocumentId: String? = null
     ): Presentation {
         val bytes = file.readBytes()
         val existingPdf = if (isPdf(bytes)) file else null
@@ -75,7 +77,8 @@ object PresentationLoader {
             sourceUri = sourceUri,
             pdfCacheDir = pdfCacheDir,
             existingPdfFile = existingPdf,
-            overrideTitle = displayTitle
+            overrideTitle = displayTitle,
+            overrideDocumentId = overrideDocumentId
         )
     }
 

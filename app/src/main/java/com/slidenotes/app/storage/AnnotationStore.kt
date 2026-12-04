@@ -3,6 +3,8 @@ package com.slidenotes.app.storage
 import android.content.Context
 import android.graphics.Bitmap
 import com.slidenotes.app.model.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
@@ -35,6 +37,14 @@ class AnnotationStore(context: Context) {
     private val docThumbsDir: File = File(context.filesDir, "doc_thumbs").apply { mkdirs() }
     private val recentFile = File(context.filesDir, "recent_documents.json")
     private val foldersFile = File(context.filesDir, "folders.json")
+    private val driveManifestFile = File(context.filesDir, "drive_sync_manifest.json")
+
+    /** Monotonic counter incremented on every local data change so real-time Drive sync can debounce & push diffs. */
+    val localChangeVersion = MutableStateFlow(0L)
+
+    fun notifyLocalChange() {
+        localChangeVersion.value = System.currentTimeMillis()
+    }
 
     fun isDarkMode(defaultValue: Boolean = false): Boolean = prefs.getBoolean("dark_mode", defaultValue)
     fun setDarkMode(enabled: Boolean) = prefs.edit().putBoolean("dark_mode", enabled).apply()
@@ -153,7 +163,29 @@ class AnnotationStore(context: Context) {
         prefs.edit().putString("skipped_update_tag", tag).apply()
     }
 
-    // ─── GOOGLE DRIVE SYNC PREFERENCES & FULL BACKUP ZIP ─────────────
+    fun getLastToolState(): DocumentToolState {
+        val raw = prefs.getString("last_global_tool_state", null) ?: return DocumentToolState()
+        return try {
+            json.decodeFromString<DocumentToolState>(raw)
+        } catch (_: Exception) {
+            DocumentToolState()
+        }
+    }
+
+    fun setLastToolState(state: DocumentToolState) {
+        try {
+            prefs.edit().putString("last_global_tool_state", json.encodeToString(state)).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    // ─── GOOGLE DRIVE SYNC PREFERENCES & INCREMENTAL DIFF ENGINE ─────
+
+    @Serializable
+    data class SyncedFileEntry(
+        val sha256: String,
+        val driveFileId: String
+    )
 
     fun isDriveConnected(): Boolean = prefs.getBoolean("drive_connected", false)
     fun setDriveConnected(connected: Boolean) = prefs.edit().putBoolean("drive_connected", connected).apply()
@@ -161,8 +193,137 @@ class AnnotationStore(context: Context) {
     fun isDriveAutoSyncEnabled(): Boolean = prefs.getBoolean("drive_auto_sync", true)
     fun setDriveAutoSyncEnabled(enabled: Boolean) = prefs.edit().putBoolean("drive_auto_sync", enabled).apply()
 
+    /** When true (default), Drive sync runs ONLY on unmetered Wi-Fi (blocks cellular AND mobile hotspot Wi-Fi!). */
+    fun isDriveWifiOnly(): Boolean = prefs.getBoolean("drive_wifi_only", true)
+    fun setDriveWifiOnly(wifiOnly: Boolean) = prefs.edit().putBoolean("drive_wifi_only", wifiOnly).apply()
+
     fun getLastDriveSyncEpochMs(): Long = prefs.getLong("drive_last_sync_ms", 0L)
     fun setLastDriveSyncEpochMs(ts: Long) = prefs.edit().putLong("drive_last_sync_ms", ts).apply()
+
+    fun loadDriveManifest(): Map<String, SyncedFileEntry> {
+        if (!driveManifestFile.exists()) return emptyMap()
+        return try {
+            json.decodeFromString<Map<String, SyncedFileEntry>>(driveManifestFile.readText())
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveDriveManifest(manifest: Map<String, SyncedFileEntry>) {
+        try {
+            driveManifestFile.writeText(json.encodeToString(manifest))
+        } catch (_: Exception) {
+        }
+    }
+
+    fun clearDriveManifest() {
+        try {
+            if (driveManifestFile.exists()) driveManifestFile.delete()
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Collects all local syncable files keyed by Drive-safe flat names (e.g. `annotations__doc1.json`)
+     * so incremental sync can hash-compare and upload ONLY changed files!
+     */
+    fun collectLocalSyncFiles(): Map<String, ByteArray> {
+        val result = LinkedHashMap<String, ByteArray>()
+        if (recentFile.exists() && recentFile.isFile) {
+            result["recent_documents.json"] = recentFile.readBytes()
+        }
+        if (foldersFile.exists() && foldersFile.isFile) {
+            result["folders.json"] = foldersFile.readBytes()
+        }
+        annotationsDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.endsWith(".json")) {
+                result["annotations__${f.name}"] = f.readBytes()
+            }
+        }
+        userImagesDir.listFiles()?.forEach { f ->
+            if (f.isFile) {
+                result["user_images__${f.name}"] = f.readBytes()
+            }
+        }
+        docThumbsDir.listFiles()?.forEach { f ->
+            if (f.isFile) {
+                result["doc_thumbs__${f.name}"] = f.readBytes()
+            }
+        }
+
+        val prefsMap = LinkedHashMap<String, String>()
+        prefs.all.forEach { (k, v) ->
+            if (v != null && !k.startsWith("drive_")) {
+                val typed = when (v) {
+                    is Boolean -> "B:$v"
+                    is Int -> "I:$v"
+                    is Long -> "L:$v"
+                    is String -> "S:$v"
+                    else -> null
+                }
+                if (typed != null) prefsMap[k] = typed
+            }
+        }
+        result["prefs.json"] = json.encodeToString(prefsMap).toByteArray(Charsets.UTF_8)
+        return result
+    }
+
+    /**
+     * Applies a single downloaded incremental sync file back to local storage.
+     */
+    fun applyDownloadedSyncFile(remoteName: String, data: ByteArray): Boolean {
+        if (remoteName.contains("..") || remoteName.contains("/")) return false
+        return when {
+            remoteName == "recent_documents.json" -> {
+                recentFile.writeBytes(data)
+                true
+            }
+            remoteName == "folders.json" -> {
+                foldersFile.writeBytes(data)
+                true
+            }
+            remoteName == "prefs.json" -> {
+                try {
+                    val prefsMap = json.decodeFromString<Map<String, String>>(String(data, Charsets.UTF_8))
+                    val editor = prefs.edit()
+                    prefsMap.forEach { (k, rawVal) ->
+                        when {
+                            rawVal.startsWith("B:") -> editor.putBoolean(k, rawVal.substring(2).toBoolean())
+                            rawVal.startsWith("I:") -> rawVal.substring(2).toIntOrNull()?.let { editor.putInt(k, it) }
+                            rawVal.startsWith("L:") -> rawVal.substring(2).toLongOrNull()?.let { editor.putLong(k, it) }
+                            rawVal.startsWith("S:") -> editor.putString(k, rawVal.substring(2))
+                        }
+                    }
+                    editor.apply()
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            remoteName.startsWith("annotations__") -> {
+                val fName = remoteName.removePrefix("annotations__")
+                if (fName.isNotBlank()) {
+                    File(annotationsDir, fName).writeBytes(data)
+                    true
+                } else false
+            }
+            remoteName.startsWith("user_images__") -> {
+                val fName = remoteName.removePrefix("user_images__")
+                if (fName.isNotBlank()) {
+                    File(userImagesDir, fName).writeBytes(data)
+                    true
+                } else false
+            }
+            remoteName.startsWith("doc_thumbs__") -> {
+                val fName = remoteName.removePrefix("doc_thumbs__")
+                if (fName.isNotBlank()) {
+                    File(docThumbsDir, fName).writeBytes(data)
+                    true
+                } else false
+            }
+            else -> false
+        }
+    }
 
     /**
      * Packages all local SlideNotes data (folders, recent docs, annotations, user images,
@@ -331,7 +492,8 @@ class AnnotationStore(context: Context) {
         notePageTemplates: Map<Int, PageTemplate> = emptyMap(),
         noteOrientation: PageOrientation = PageOrientation.PORTRAIT,
         pageScrollMode: PageScrollMode = PageScrollMode.PAGED,
-        animationProgressBySlide: Map<Int, Int> = emptyMap()
+        animationProgressBySlide: Map<Int, Int> = emptyMap(),
+        toolState: DocumentToolState? = null
     ) {
         try {
             val cleanedStrokes = slides.filterValues { it.isNotEmpty() }
@@ -351,7 +513,8 @@ class AnnotationStore(context: Context) {
                 notePageTemplates = notePageTemplates,
                 noteOrientation = noteOrientation,
                 pageScrollMode = pageScrollMode,
-                animationProgressBySlide = cleanedAnimProgress
+                animationProgressBySlide = cleanedAnimProgress,
+                toolState = toolState
             )
             val file = File(annotationsDir, "$documentId.json")
             file.writeText(json.encodeToString(payload))
@@ -367,6 +530,7 @@ class AnnotationStore(context: Context) {
                 } else doc
             }
             recentFile.writeText(json.encodeToString(updated))
+            notifyLocalChange()
         } catch (_: Exception) {
         }
     }
@@ -524,6 +688,7 @@ class AnnotationStore(context: Context) {
             )
             val updated = (listOf(merged) + existingList.filterNot { it.documentId == doc.documentId }).take(80)
             recentFile.writeText(json.encodeToString(updated))
+            notifyLocalChange()
         } catch (_: Exception) {
         }
     }
@@ -536,6 +701,7 @@ class AnnotationStore(context: Context) {
                 } else doc
             }
             recentFile.writeText(json.encodeToString(updated))
+            notifyLocalChange()
         } catch (_: Exception) {
         }
     }
@@ -548,17 +714,50 @@ class AnnotationStore(context: Context) {
                 } else doc
             }
             recentFile.writeText(json.encodeToString(updated))
+            notifyLocalChange()
         } catch (_: Exception) {
         }
+    }
+
+    private fun deleteDocumentAssets(documentId: String) {
+        // Delete user_images referenced ONLY by this document
+        try {
+            val ann = loadAnnotations(documentId)
+            val candidatePaths = ann?.imagesBySlide?.values
+                ?.flatten()
+                ?.map { it.filePath }
+                ?.toSet()
+                .orEmpty()
+            if (candidatePaths.isNotEmpty()) {
+                val otherReferenced = HashSet<String>()
+                annotationsDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".json") && f.name != "$documentId.json") {
+                        try {
+                            val otherAnn = json.decodeFromString<DocumentAnnotations>(f.readText())
+                            otherAnn.imagesBySlide.values.flatten().forEach { otherReferenced.add(it.filePath) }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                for (path in candidatePaths) {
+                    if (path !in otherReferenced) {
+                        try { File(path).delete() } catch (_: Exception) {}
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        File(annotationsDir, "$documentId.json").delete()
+        File(docThumbsDir, "$documentId.png").delete()
+        deleteImportedDocumentFiles(documentId)
     }
 
     fun permanentlyDeleteDocument(documentId: String) {
         try {
             val updated = loadRecentDocuments().filterNot { it.documentId == documentId }
             recentFile.writeText(json.encodeToString(updated))
-            File(annotationsDir, "$documentId.json").delete()
-            File(docThumbsDir, "$documentId.png").delete()
-            deleteImportedDocumentFiles(documentId)
+            deleteDocumentAssets(documentId)
+            notifyLocalChange()
         } catch (_: Exception) {
         }
     }
@@ -568,12 +767,11 @@ class AnnotationStore(context: Context) {
             val all = loadRecentDocuments()
             val trashed = all.filter { it.isTrashed }
             trashed.forEach { doc ->
-                File(annotationsDir, "${doc.documentId}.json").delete()
-                File(docThumbsDir, "${doc.documentId}.png").delete()
-                deleteImportedDocumentFiles(doc.documentId)
+                deleteDocumentAssets(doc.documentId)
             }
             val remaining = all.filterNot { it.isTrashed }
             recentFile.writeText(json.encodeToString(remaining))
+            notifyLocalChange()
         } catch (_: Exception) {
         }
     }
@@ -584,6 +782,7 @@ class AnnotationStore(context: Context) {
                 if (doc.documentId == documentId) doc.copy(folderId = folderId) else doc
             }
             recentFile.writeText(json.encodeToString(updated))
+            notifyLocalChange()
         } catch (_: Exception) {
         }
     }
@@ -611,6 +810,7 @@ class AnnotationStore(context: Context) {
         )
         val updated = loadFolders() + folder
         foldersFile.writeText(json.encodeToString(updated))
+        notifyLocalChange()
         return folder
     }
 
@@ -621,6 +821,7 @@ class AnnotationStore(context: Context) {
             if (f.id == folderId) f.copy(name = trimmed) else f
         }
         foldersFile.writeText(json.encodeToString(updated))
+        notifyLocalChange()
     }
 
     fun updateFolderColor(folderId: String, colorArgb: Int) {
@@ -628,6 +829,7 @@ class AnnotationStore(context: Context) {
             if (f.id == folderId) f.copy(colorArgb = colorArgb) else f
         }
         foldersFile.writeText(json.encodeToString(updated))
+        notifyLocalChange()
     }
 
     fun moveFolder(folderId: String, newParentId: String?) {
@@ -643,6 +845,7 @@ class AnnotationStore(context: Context) {
             if (f.id == folderId) f.copy(parentFolderId = newParentId) else f
         }
         foldersFile.writeText(json.encodeToString(updated))
+        notifyLocalChange()
     }
 
     fun deleteFolder(folderId: String) {
@@ -658,5 +861,6 @@ class AnnotationStore(context: Context) {
             if (doc.folderId == folderId) doc.copy(folderId = fallbackParent) else doc
         }
         recentFile.writeText(json.encodeToString(updatedDocs))
+        notifyLocalChange()
     }
 }

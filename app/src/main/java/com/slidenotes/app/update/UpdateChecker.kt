@@ -25,7 +25,7 @@ data class UpdateInfo(
 object UpdateChecker {
 
     const val GITHUB_OWNER = "ahmetefekoc"
-    const val GITHUB_REPO = "spen-notes"
+    const val GITHUB_REPO = "slide-notes"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
 
     private val json = Json { ignoreUnknownKeys = true }

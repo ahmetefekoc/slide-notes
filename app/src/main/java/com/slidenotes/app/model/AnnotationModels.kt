@@ -110,6 +110,20 @@ data class UserImageOverlay(
 )
 
 @Serializable
+data class DocumentToolState(
+    val currentTool: DrawingTool = DrawingTool.PEN,
+    val penColor: Int = 0xFF2563EB.toInt(),
+    val highlighterColor: Int = 0xFFFACC15.toInt(),
+    val tapeColor: Int = 0xFFCBD5E1.toInt(),
+    val penWidthRatio: Float = 0.0040f,
+    val highlighterWidthRatio: Float = 0.026f,
+    val tapeWidthRatio: Float = 0.032f,
+    val highlighterAlpha: Float = 0.45f,
+    val eraserMode: EraserMode = EraserMode.OBJECT,
+    val pixelEraserRadiusRatio: Float = 0.024f
+)
+
+@Serializable
 data class DocumentAnnotations(
     val documentId: String,
     val title: String,
@@ -132,7 +146,9 @@ data class DocumentAnnotations(
     /** Per-document navigation mode: Paged (Next/Prev) vs Vertical Scroll */
     val pageScrollMode: PageScrollMode = PageScrollMode.PAGED,
     /** Persisted per-slide animation step progress (slideIndex -> completedStepCount) */
-    val animationProgressBySlide: Map<Int, Int> = emptyMap()
+    val animationProgressBySlide: Map<Int, Int> = emptyMap(),
+    /** Persisted per-document pen/highlighter/tape/eraser state */
+    val toolState: DocumentToolState? = null
 )
 
 @Serializable

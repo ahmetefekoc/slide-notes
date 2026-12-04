@@ -202,50 +202,100 @@ fun SlideNotesApp(
     var customDocOrder by remember { mutableStateOf(store.getCustomDocOrder()) }
     var availableUpdate by remember { mutableStateOf<UpdateInfo?>(null) }
 
-    // Google Drive Sync state
+    // Google Drive Incremental Sync state
     var driveConnected by remember { mutableStateOf(store.isDriveConnected()) }
     var driveAutoSync by remember { mutableStateOf(store.isDriveAutoSyncEnabled()) }
+    var driveWifiOnly by remember { mutableStateOf(store.isDriveWifiOnly()) }
     var lastDriveSyncMs by remember { mutableLongStateOf(store.getLastDriveSyncEpochMs()) }
     var driveSyncing by remember { mutableStateOf(false) }
     var driveStatusMsg by remember { mutableStateOf<String?>(null) }
     var showDriveDialog by remember { mutableStateOf(false) }
     var pendingDriveAction by remember { mutableStateOf<String?>(null) }
+    val localChangeVersion by store.localChangeVersion.collectAsState()
 
-    fun executeDriveWithToken(action: String, token: String) {
+    fun executeDriveWithToken(action: String, token: String, silent: Boolean = false) {
         scope.launch {
+            if (driveSyncing) return@launch
+            val (allowed, reason) = GoogleDriveSyncManager.isNetworkAllowedForSync(context, driveWifiOnly)
+            if (!allowed) {
+                if (!silent) driveStatusMsg = reason
+                return@launch
+            }
             driveSyncing = true
-            driveStatusMsg = if (action == "DOWNLOAD") "Drive'dan indiriliyor..." else "Drive'a yedekleniyor..."
+            if (!silent) {
+                driveStatusMsg = if (action == "DOWNLOAD") "Drive'dan indiriliyor..." else "Değişen dosyalar eşitleniyor..."
+            }
             try {
                 when (action) {
                     "UPLOAD" -> {
-                        val zipBytes = withContext(Dispatchers.IO) { store.exportBackupZipBytes() }
-                        val res = GoogleDriveSyncManager.uploadBackup(token, zipBytes)
-                        res.onSuccess { msg ->
+                        val (localFiles, manifest) = withContext(Dispatchers.IO) {
+                            store.collectLocalSyncFiles() to store.loadDriveManifest()
+                        }
+                        val res = GoogleDriveSyncManager.syncIncrementalUpload(token, localFiles, manifest)
+                        res.onSuccess { outcome ->
+                            withContext(Dispatchers.IO) { store.saveDriveManifest(outcome.updatedManifest) }
                             val now = System.currentTimeMillis()
                             lastDriveSyncMs = now
                             store.setLastDriveSyncEpochMs(now)
-                            driveStatusMsg = msg
+                            driveStatusMsg = when {
+                                outcome.uploadedCount == 0 && outcome.deletedCount == 0 ->
+                                    "Tüm dosyalar zaten güncel (${outcome.skippedCount} dosya)."
+                                outcome.deletedCount > 0 && outcome.uploadedCount == 0 ->
+                                    "${outcome.deletedCount} silinen dosya Drive'dan temizlendi."
+                                outcome.deletedCount > 0 -> {
+                                    val kb = (outcome.uploadedBytes / 1024L).coerceAtLeast(1L)
+                                    "${outcome.uploadedCount} güncellendi ($kb KB), ${outcome.deletedCount} Drive'dan silindi."
+                                }
+                                else -> {
+                                    val kb = (outcome.uploadedBytes / 1024L).coerceAtLeast(1L)
+                                    "${outcome.uploadedCount} değişen dosya eşitlendi ($kb KB, ${outcome.skippedCount} değişmedi)."
+                                }
+                            }
                         }.onFailure { err ->
-                            driveStatusMsg = "Hata: ${err.localizedMessage ?: "Yüklenemedi"}"
+                            if (!silent) {
+                                driveStatusMsg = "Hata: ${err.localizedMessage ?: "Yüklenemedi"}"
+                            }
                         }
                     }
                     "DOWNLOAD" -> {
-                        val res = GoogleDriveSyncManager.downloadBackup(token)
-                        res.onSuccess { bytes ->
-                            if (bytes == null) {
-                                driveStatusMsg = "Google Drive'da henüz yedek bulunamadı."
-                            } else {
-                                val count = withContext(Dispatchers.IO) { store.importBackupZipBytes(bytes) }
-                                val now = System.currentTimeMillis()
-                                lastDriveSyncMs = now
-                                store.setLastDriveSyncEpochMs(now)
-                                recentDocs = store.loadRecentDocuments()
-                                folders = store.loadFolders()
-                                librarySortField = store.getLibrarySortField()
-                                librarySortAscending = store.isLibrarySortAscending()
-                                customFolderOrder = store.getCustomFolderOrder()
-                                customDocOrder = store.getCustomDocOrder()
-                                driveStatusMsg = "Google Drive'dan geri yüklendi ($count öğe)."
+                        val res = GoogleDriveSyncManager.downloadAllIncremental(token)
+                        res.onSuccess { outcome ->
+                            when {
+                                outcome.files.isNotEmpty() -> {
+                                    var count = 0
+                                    withContext(Dispatchers.IO) {
+                                        outcome.files.forEach { (name, bytes) ->
+                                            if (store.applyDownloadedSyncFile(name, bytes)) count++
+                                        }
+                                        store.saveDriveManifest(outcome.manifest)
+                                    }
+                                    val now = System.currentTimeMillis()
+                                    lastDriveSyncMs = now
+                                    store.setLastDriveSyncEpochMs(now)
+                                    recentDocs = store.loadRecentDocuments()
+                                    folders = store.loadFolders()
+                                    librarySortField = store.getLibrarySortField()
+                                    librarySortAscending = store.isLibrarySortAscending()
+                                    customFolderOrder = store.getCustomFolderOrder()
+                                    customDocOrder = store.getCustomDocOrder()
+                                    driveStatusMsg = "Google Drive'dan geri yüklendi ($count dosya)."
+                                }
+                                outcome.legacyZipBytes != null -> {
+                                    val count = withContext(Dispatchers.IO) { store.importBackupZipBytes(outcome.legacyZipBytes) }
+                                    val now = System.currentTimeMillis()
+                                    lastDriveSyncMs = now
+                                    store.setLastDriveSyncEpochMs(now)
+                                    recentDocs = store.loadRecentDocuments()
+                                    folders = store.loadFolders()
+                                    librarySortField = store.getLibrarySortField()
+                                    librarySortAscending = store.isLibrarySortAscending()
+                                    customFolderOrder = store.getCustomFolderOrder()
+                                    customDocOrder = store.getCustomDocOrder()
+                                    driveStatusMsg = "Google Drive yedeğinden geri yüklendi ($count öğe)."
+                                }
+                                else -> {
+                                    driveStatusMsg = "Google Drive'da henüz yedek bulunamadı."
+                                }
                             }
                         }.onFailure { err ->
                             driveStatusMsg = "Hata: ${err.localizedMessage ?: "İndirilemedi"}"
@@ -270,7 +320,7 @@ fun SlideNotesApp(
         if (token != null) {
             driveConnected = true
             store.setDriveConnected(true)
-            executeDriveWithToken(act, token)
+            executeDriveWithToken(act, token, silent = false)
         } else {
             driveSyncing = false
             driveStatusMsg = "Google Drive izni iptal edildi."
@@ -279,6 +329,11 @@ fun SlideNotesApp(
 
     fun triggerDriveAction(action: String) {
         if (driveSyncing) return
+        val (allowed, reason) = GoogleDriveSyncManager.isNetworkAllowedForSync(context, driveWifiOnly)
+        if (!allowed) {
+            driveStatusMsg = reason
+            return
+        }
         scope.launch {
             driveSyncing = true
             driveStatusMsg = "Google hesabı doğrulanıyor..."
@@ -286,7 +341,8 @@ fun SlideNotesApp(
                 is DriveAuthOutcome.Authorized -> {
                     driveConnected = true
                     store.setDriveConnected(true)
-                    executeDriveWithToken(action, outcome.accessToken)
+                    driveSyncing = false
+                    executeDriveWithToken(action, outcome.accessToken, silent = false)
                 }
                 is DriveAuthOutcome.NeedsConsent -> {
                     pendingDriveAction = action
@@ -307,17 +363,32 @@ fun SlideNotesApp(
         }
     }
 
-    // Check GitHub Releases & silent Google Drive Auto-Sync on startup
+    // Check GitHub Releases & silent incremental Drive sync on startup
     LaunchedEffect(Unit) {
         val update = UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
         if (update != null && update.latestTag != store.getSkippedUpdateTag()) {
             availableUpdate = update
         }
         if (driveConnected && driveAutoSync) {
-            val outcome = GoogleDriveSyncManager.requestAuthorization(context)
-            if (outcome is DriveAuthOutcome.Authorized) {
-                executeDriveWithToken("UPLOAD", outcome.accessToken)
+            val (allowed, _) = GoogleDriveSyncManager.isNetworkAllowedForSync(context, driveWifiOnly)
+            if (allowed) {
+                val outcome = GoogleDriveSyncManager.requestAuthorization(context)
+                if (outcome is DriveAuthOutcome.Authorized) {
+                    executeDriveWithToken("UPLOAD", outcome.accessToken, silent = true)
+                }
             }
+        }
+    }
+
+    // Debounced real-time incremental auto-sync on EVERY local change (strokes, folders, notes, settings)
+    LaunchedEffect(localChangeVersion, driveConnected, driveAutoSync, driveWifiOnly) {
+        if (localChangeVersion == 0L || !driveConnected || !driveAutoSync) return@LaunchedEffect
+        delay(2500L)
+        val (allowed, _) = GoogleDriveSyncManager.isNetworkAllowedForSync(context, driveWifiOnly)
+        if (!allowed || driveSyncing) return@LaunchedEffect
+        val outcome = GoogleDriveSyncManager.requestAuthorization(context)
+        if (outcome is DriveAuthOutcome.Authorized) {
+            executeDriveWithToken("UPLOAD", outcome.accessToken, silent = true)
         }
     }
 
@@ -472,6 +543,7 @@ fun SlideNotesApp(
             errorMessage = null
             try {
                 val fileName = resolveDisplayName(context, uri)
+                val uniqueDocId = "doc_${UUID.randomUUID().toString().replace("-", "").take(16)}"
                 val (loaded, rawBytes) = withContext(Dispatchers.IO) {
                     val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: throw IllegalStateException("Dosya açılamadı.")
@@ -479,52 +551,30 @@ fun SlideNotesApp(
                         bytes = bytes,
                         fileName = fileName,
                         sourceUri = uri.toString(),
-                        pdfCacheDir = store.pdfCacheDir
+                        pdfCacheDir = store.pdfCacheDir,
+                        overrideDocumentId = uniqueDocId
                     )
                     pres to bytes
                 }
 
-                val existingDoc = store.loadRecentDocuments().firstOrNull { it.documentId == loaded.id }
-                if (existingDoc != null &&
-                    !existingDoc.isTrashed &&
-                    store.hasImportedDocumentFile(loaded.id, loaded.format.name)
-                ) {
-                    val localFile = store.getImportedDocumentFile(loaded.id, loaded.format.name)
-                    val savedPres = loaded.copy(
-                        title = existingDoc.title,
-                        sourceUri = localFile?.let { Uri.fromFile(it).toString() } ?: existingDoc.uriString
-                    )
-                    store.recordRecentDocument(
-                        existingDoc.copy(
-                            lastOpenedEpochMs = System.currentTimeMillis(),
-                            localFilePath = localFile?.absolutePath ?: existingDoc.localFilePath,
-                            slideCount = loaded.slides.size,
-                            hasAnnotations = store.hasAnnotations(loaded.id)
-                        )
-                    )
-                    unsavedExternalDocs.remove(loaded.id)
-                    refreshLibrary()
-                    openPresentationInTab(savedPres)
-                    importNoticeMessage = "\"${existingDoc.title}\" zaten notlarınızda kayıtlı."
-                } else {
-                    val stagedFile = withContext(Dispatchers.IO) {
-                        store.stagePendingImportFile(loaded.id, loaded.format, rawBytes)
-                    }
-                    val defaultTitle = existingDoc?.title?.takeIf { it.isNotBlank() } ?: loaded.title
-                    val suggestedFolderId = existingDoc?.folderId ?: selectedFolderId
-                    val pending = PendingExternalImport(
-                        documentId = loaded.id,
-                        defaultTitle = defaultTitle,
-                        format = loaded.format,
-                        slideCount = loaded.slides.size,
-                        pendingFilePath = stagedFile.absolutePath,
-                        sourceUriString = uri.toString(),
-                        suggestedFolderId = suggestedFolderId
-                    )
-                    unsavedExternalDocs[loaded.id] = pending
-                    openPresentationInTab(loaded.copy(title = defaultTitle), saveCoverThumb = false)
-                    importDialogTarget = pending
+                // Every external import gets its own unique documentId so importing the same file
+                // into another folder never moves or overwrites an existing copy!
+                val stagedFile = withContext(Dispatchers.IO) {
+                    store.stagePendingImportFile(loaded.id, loaded.format, rawBytes)
                 }
+                val defaultTitle = loaded.title
+                val pending = PendingExternalImport(
+                    documentId = loaded.id,
+                    defaultTitle = defaultTitle,
+                    format = loaded.format,
+                    slideCount = loaded.slides.size,
+                    pendingFilePath = stagedFile.absolutePath,
+                    sourceUriString = uri.toString(),
+                    suggestedFolderId = selectedFolderId
+                )
+                unsavedExternalDocs[loaded.id] = pending
+                openPresentationInTab(loaded.copy(title = defaultTitle), saveCoverThumb = false)
+                importDialogTarget = pending
             } catch (e: Exception) {
                 errorMessage = e.message ?: "Harici belge açılırken bir hata oluştu."
             } finally {
@@ -550,6 +600,7 @@ fun SlideNotesApp(
                 } catch (_: Exception) {
                 }
                 val fileName = resolveDisplayName(context, uri)
+                val uniqueDocId = "doc_${UUID.randomUUID().toString().replace("-", "").take(16)}"
                 val (loaded, savedFile) = withContext(Dispatchers.IO) {
                     val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: throw IllegalStateException("Dosya açılamadı.")
@@ -557,7 +608,8 @@ fun SlideNotesApp(
                         bytes = bytes,
                         fileName = fileName,
                         sourceUri = uri.toString(),
-                        pdfCacheDir = store.pdfCacheDir
+                        pdfCacheDir = store.pdfCacheDir,
+                        overrideDocumentId = uniqueDocId
                     )
                     val importedFile = store.saveImportedDocumentFile(pres.id, pres.format, bytes)
                     val finalPres = if (pres.format == PresentationFormat.PDF) {
@@ -644,7 +696,8 @@ fun SlideNotesApp(
                                     file = effectiveFile,
                                     displayTitle = doc.title,
                                     sourceUri = Uri.fromFile(effectiveFile).toString(),
-                                    pdfCacheDir = store.pdfCacheDir
+                                    pdfCacheDir = store.pdfCacheDir,
+                                    overrideDocumentId = doc.documentId
                                 )
                                 pres to effectiveFile
                             } else {
@@ -657,7 +710,8 @@ fun SlideNotesApp(
                                     fileName = doc.title,
                                     sourceUri = doc.uriString,
                                     pdfCacheDir = store.pdfCacheDir,
-                                    overrideTitle = doc.title
+                                    overrideTitle = doc.title,
+                                    overrideDocumentId = doc.documentId
                                 )
                                 val importedFile = store.saveImportedDocumentFile(pres.id, pres.format, bytes)
                                 val finalPres = if (pres.format == PresentationFormat.PDF) {
@@ -1031,7 +1085,7 @@ fun SlideNotesApp(
                                 color = palette.textSecondary
                             )
                             Text(
-                                text = "Tüm klasörler, çizimler, eklenen görseller, animasyon ilerlemeleri ve ayarlar Drive'daki \"SlideNotes Backup\" klasörüne eşitlenir.",
+                                text = "Yalnızca değişen dosyalar (çizimler, klasörler, görseller, ayarlar) Drive'daki \"SlideNotes Backup\" klasörüne artımlı olarak eşitlenir.",
                                 fontSize = 12.sp,
                                 color = palette.textSecondary
                             )
@@ -1041,12 +1095,33 @@ fun SlideNotesApp(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Açılışta otomatik eşitle", fontSize = 13.sp, color = palette.textPrimary)
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("Her değişiklikte otomatik eşitle", fontSize = 13.sp, color = palette.textPrimary)
+                                    Text("Çizim, not ve klasör değişikliklerinde anlık yedekler", fontSize = 11.sp, color = palette.textSecondary)
+                                }
                                 Switch(
                                     checked = driveAutoSync,
                                     onCheckedChange = { enabled ->
                                         driveAutoSync = enabled
                                         store.setDriveAutoSyncEnabled(enabled)
+                                    }
+                                )
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("Sadece sınırsız Wi-Fi", fontSize = 13.sp, color = palette.textPrimary)
+                                    Text("Mobil veri ve paylaşılan Wi-Fi (hotspot) hariç", fontSize = 11.sp, color = palette.textSecondary)
+                                }
+                                Switch(
+                                    checked = driveWifiOnly,
+                                    onCheckedChange = { enabled ->
+                                        driveWifiOnly = enabled
+                                        store.setDriveWifiOnly(enabled)
                                     }
                                 )
                             }
@@ -1103,6 +1178,7 @@ fun SlideNotesApp(
                                     onClick = {
                                         driveConnected = false
                                         store.setDriveConnected(false)
+                                        store.clearDriveManifest()
                                         driveStatusMsg = "Google Drive bağlantısı kesildi."
                                     },
                                     enabled = !driveSyncing,
@@ -1207,8 +1283,8 @@ fun SlideNotesApp(
                 AddExternalDocumentDialog(
                     pending = pending,
                     folders = folders,
-                    onCreateFolder = { name, colorArgb ->
-                        val created = store.createFolder(name, colorArgb, null)
+                    onCreateFolder = { name, colorArgb, parentId ->
+                        val created = store.createFolder(name, colorArgb, parentId)
                         refreshLibrary()
                         created
                     },
@@ -1224,11 +1300,17 @@ fun SlideNotesApp(
     }
 }
 
+private data class FolderTreeRow(
+    val folder: NoteFolder,
+    val depth: Int,
+    val hasChildren: Boolean
+)
+
 @Composable
 private fun AddExternalDocumentDialog(
     pending: PendingExternalImport,
     folders: List<NoteFolder>,
-    onCreateFolder: (name: String, colorArgb: Int) -> NoteFolder,
+    onCreateFolder: (name: String, colorArgb: Int, parentId: String?) -> NoteFolder,
     onConfirmAdd: (title: String, folderId: String?) -> Unit,
     onViewOnly: () -> Unit
 ) {
@@ -1237,6 +1319,41 @@ private fun AddExternalDocumentDialog(
     var chosenFolderId by remember(pending.documentId) { mutableStateOf(pending.suggestedFolderId) }
     var showNewFolderRow by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+
+    // Expandable tree state: auto-expand ancestors of suggestedFolderId if it's nested
+    val expandedFolderIds = remember(pending.documentId) {
+        mutableStateListOf<String>().apply {
+            var cur = folders.firstOrNull { it.id == pending.suggestedFolderId }?.parentFolderId
+            val visited = HashSet<String>()
+            while (cur != null && visited.add(cur)) {
+                add(cur)
+                cur = folders.firstOrNull { it.id == cur }?.parentFolderId
+            }
+        }
+    }
+
+    val visibleFolderRows = remember(folders, expandedFolderIds.toList()) {
+        val folderById = folders.associateBy { it.id }
+        val childrenByParent = folders.groupBy { f ->
+            val p = f.parentFolderId
+            if (p != null && folderById.containsKey(p)) p else null
+        }
+        val rows = mutableListOf<FolderTreeRow>()
+        val visited = HashSet<String>()
+        fun appendChildren(parentId: String?, depth: Int) {
+            val children = childrenByParent[parentId].orEmpty()
+            for (f in children) {
+                if (!visited.add(f.id)) continue
+                val hasKids = !childrenByParent[f.id].isNullOrEmpty()
+                rows.add(FolderTreeRow(folder = f, depth = depth, hasChildren = hasKids))
+                if (hasKids && f.id in expandedFolderIds) {
+                    appendChildren(f.id, depth + 1)
+                }
+            }
+        }
+        appendChildren(null, 0)
+        rows
+    }
 
     val formatLabel = pending.format.name
     val pageUnit = if (pending.format == PresentationFormat.PDF) "sayfa" else "slayt"
@@ -1337,7 +1454,11 @@ private fun AddExternalDocumentDialog(
                         FilledTonalButton(
                             onClick = {
                                 if (newFolderName.isNotBlank()) {
-                                    val created = onCreateFolder(newFolderName.trim(), 0xFF2563EB.toInt())
+                                    val parentId = chosenFolderId
+                                    val created = onCreateFolder(newFolderName.trim(), 0xFF2563EB.toInt(), parentId)
+                                    if (parentId != null && parentId !in expandedFolderIds) {
+                                        expandedFolderIds.add(parentId)
+                                    }
                                     chosenFolderId = created.id
                                     newFolderName = ""
                                     showNewFolderRow = false
@@ -1399,9 +1520,10 @@ private fun AddExternalDocumentDialog(
                         }
                     }
 
-                    items(folders, key = { it.id }) { folder ->
+                    items(visibleFolderRows, key = { it.folder.id }) { row ->
+                        val folder = row.folder
                         val isSelected = chosenFolderId == folder.id
-                        val parentName = folders.firstOrNull { it.id == folder.parentFolderId }?.name
+                        val isExpanded = folder.id in expandedFolderIds
                         Surface(
                             color = if (isSelected) palette.accentBlueSoft else palette.appBg,
                             shape = RoundedCornerShape(10.dp),
@@ -1411,36 +1533,47 @@ private fun AddExternalDocumentDialog(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .padding(start = (row.depth * 18).dp)
                                 .clickable { chosenFolderId = folder.id }
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
                             ) {
+                                if (row.hasChildren) {
+                                    IconButton(
+                                        onClick = {
+                                            if (isExpanded) expandedFolderIds.remove(folder.id)
+                                            else expandedFolderIds.add(folder.id)
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                                            contentDescription = if (isExpanded) "Alt klasörleri gizle" else "Alt klasörleri göster",
+                                            tint = palette.textSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                } else {
+                                    Spacer(Modifier.width(8.dp))
+                                }
                                 Icon(
                                     Icons.Default.Folder,
                                     contentDescription = null,
                                     tint = Color(folder.colorArgb),
                                     modifier = Modifier.size(18.dp)
                                 )
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = folder.name,
-                                        color = if (isSelected) palette.accentBlue else palette.textPrimary,
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                        fontSize = 13.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (parentName != null) {
-                                        Text(
-                                            text = "$parentName içinde",
-                                            color = palette.textSecondary,
-                                            fontSize = 11.sp
-                                        )
-                                    }
-                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = folder.name,
+                                    color = if (isSelected) palette.accentBlue else palette.textPrimary,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 if (isSelected) {
                                     Icon(
                                         Icons.Default.Check,
@@ -1625,16 +1758,20 @@ private fun PresentationEditorScreen(
     var textSelectionPopup by remember { mutableStateOf<Pair<String, String>?>(null) }
     val clipboardManager = LocalClipboardManager.current
 
-    var currentTool by remember { mutableStateOf(DrawingTool.PEN) }
-    var eraserMode by remember { mutableStateOf(EraserMode.OBJECT) }
-    var pixelEraserRadiusRatio by remember { mutableFloatStateOf(0.024f) }
-    var penColor by remember { mutableIntStateOf(PEN_COLORS[1]) }
-    var highlighterColor by remember { mutableIntStateOf(HIGHLIGHTER_COLORS[0]) }
-    var tapeColor by remember { mutableIntStateOf(TAPE_COLORS[0]) }
-    var penWidthRatio by remember { mutableFloatStateOf(0.0040f) }
-    var highlighterWidthRatio by remember { mutableFloatStateOf(0.026f) }
-    var tapeWidthRatio by remember { mutableFloatStateOf(0.032f) }
-    var highlighterAlpha by remember { mutableFloatStateOf(0.45f) }
+    // Per-document tool state: restores this note's saved pen/color/size; new notes inherit last-used note's tools!
+    val initTools = remember(presentation.id) {
+        savedData?.toolState ?: store.getLastToolState()
+    }
+    var currentTool by remember(presentation.id) { mutableStateOf(initTools.currentTool) }
+    var eraserMode by remember(presentation.id) { mutableStateOf(initTools.eraserMode) }
+    var pixelEraserRadiusRatio by remember(presentation.id) { mutableFloatStateOf(initTools.pixelEraserRadiusRatio) }
+    var penColor by remember(presentation.id) { mutableIntStateOf(initTools.penColor) }
+    var highlighterColor by remember(presentation.id) { mutableIntStateOf(initTools.highlighterColor) }
+    var tapeColor by remember(presentation.id) { mutableIntStateOf(initTools.tapeColor) }
+    var penWidthRatio by remember(presentation.id) { mutableFloatStateOf(initTools.penWidthRatio) }
+    var highlighterWidthRatio by remember(presentation.id) { mutableFloatStateOf(initTools.highlighterWidthRatio) }
+    var tapeWidthRatio by remember(presentation.id) { mutableFloatStateOf(initTools.tapeWidthRatio) }
+    var highlighterAlpha by remember(presentation.id) { mutableFloatStateOf(initTools.highlighterAlpha) }
     var highlighterAutoTextSize by remember { mutableStateOf(store.isHighlighterAutoTextSize()) }
     var tapeAutoTextSize by remember { mutableStateOf(store.isTapeAutoTextSize()) }
     var stylusOnlyMode by remember { mutableStateOf(true) }
@@ -1677,6 +1814,19 @@ private fun PresentationEditorScreen(
     val completedSteps = (completedStepsBySlide[currentSlideIndex] ?: 0).coerceIn(0, totalAnimSteps)
     val isPdfOrNote = presentation.format == PresentationFormat.PDF || presentation.format == PresentationFormat.NOTE
 
+    fun currentToolStateSnapshot(): DocumentToolState = DocumentToolState(
+        currentTool = currentTool,
+        penColor = penColor,
+        highlighterColor = highlighterColor,
+        tapeColor = tapeColor,
+        penWidthRatio = penWidthRatio,
+        highlighterWidthRatio = highlighterWidthRatio,
+        tapeWidthRatio = tapeWidthRatio,
+        highlighterAlpha = highlighterAlpha,
+        eraserMode = eraserMode,
+        pixelEraserRadiusRatio = pixelEraserRadiusRatio
+    )
+
     fun persistNow() {
         val strokesSnapshot = strokesBySlide.toMap()
         val imagesSnapshot = imagesBySlide.toMap()
@@ -1686,6 +1836,8 @@ private fun PresentationEditorScreen(
         val animProgressSnapshot = completedStepsBySlide.toMap()
         val totalPages = activeSlides.size
         val modeSnapshot = scrollMode
+        val toolSnapshot = currentToolStateSnapshot()
+        store.setLastToolState(toolSnapshot)
         scope.launch(Dispatchers.IO) {
             store.saveAnnotations(
                 documentId = presentation.id,
@@ -1699,9 +1851,28 @@ private fun PresentationEditorScreen(
                 notePageTemplates = templatesSnapshot,
                 noteOrientation = noteOrientation,
                 pageScrollMode = modeSnapshot,
-                animationProgressBySlide = animProgressSnapshot
+                animationProgressBySlide = animProgressSnapshot,
+                toolState = toolSnapshot
             )
         }
+    }
+
+    // Auto-save per-document & last-used global tool settings (debounced so dragging sliders stays 120fps!)
+    LaunchedEffect(
+        presentation.id,
+        currentTool,
+        penColor,
+        highlighterColor,
+        tapeColor,
+        penWidthRatio,
+        highlighterWidthRatio,
+        tapeWidthRatio,
+        highlighterAlpha,
+        eraserMode,
+        pixelEraserRadiusRatio
+    ) {
+        delay(500L)
+        persistNow()
     }
 
     fun refreshSlideThumbAndCover(slideIdx: Int) {
@@ -2216,7 +2387,7 @@ private fun PresentationEditorScreen(
                                     showColorPicker = true
                                 },
                                 widthValue = penWidthRatio,
-                                widthRange = 0.001f..0.015f,
+                                widthRange = 0.0008f..0.030f,
                                 onWidthChange = { penWidthRatio = it },
                                 onClearSlide = {
                                     if (currentStrokes.isNotEmpty()) updateCurrentSlideStrokes(emptyList())
@@ -2259,7 +2430,7 @@ private fun PresentationEditorScreen(
                                     showColorPicker = true
                                 },
                                 widthValue = penWidthRatio,
-                                widthRange = 0.001f..0.015f,
+                                widthRange = 0.0008f..0.030f,
                                 onWidthChange = { penWidthRatio = it },
                                 onClearSlide = {
                                     if (currentStrokes.isNotEmpty()) updateCurrentSlideStrokes(emptyList())
@@ -2302,7 +2473,7 @@ private fun PresentationEditorScreen(
                                     showColorPicker = true
                                 },
                                 widthValue = highlighterWidthRatio,
-                                widthRange = 0.010f..0.055f,
+                                widthRange = 0.008f..0.080f,
                                 onWidthChange = { highlighterWidthRatio = it },
                                 opacityValue = highlighterAlpha,
                                 onOpacityChange = { highlighterAlpha = it },
@@ -2393,27 +2564,15 @@ private fun PresentationEditorScreen(
                                         Icon(Icons.Default.Add, contentDescription = "Özel Renk", tint = Color.White, modifier = Modifier.size(15.dp))
                                     }
                                 }
-                                val tapeDisplay = (tapeWidthRatio * 1000f).toInt()
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("Kalınlık", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(54.dp))
-                                    Slider(
-                                        value = tapeWidthRatio,
-                                        onValueChange = { tapeWidthRatio = it },
-                                        valueRange = 0.014f..0.065f,
-                                        enabled = !tapeAutoTextSize,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Surface(color = AccentBlueSoft, shape = RoundedCornerShape(8.dp)) {
-                                        Text(
-                                            if (tapeAutoTextSize) "Oto" else "$tapeDisplay",
-                                            color = AccentBlue,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                }
+                                val tapeRange = 0.010f..0.090f
+                                ThicknessSliderRow(
+                                    label = "Kalınlık",
+                                    value = tapeWidthRatio,
+                                    range = tapeRange,
+                                    onValueChange = { tapeWidthRatio = it },
+                                    enabled = !tapeAutoTextSize,
+                                    autoBadgeText = if (tapeAutoTextSize) "Oto" else null
+                                )
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2470,7 +2629,7 @@ private fun PresentationEditorScreen(
                                     openPopupTool = if (openPopupTool == DrawingTool.ERASER) null else DrawingTool.ERASER
                                 } else {
                                     currentTool = DrawingTool.ERASER
-                                    openPopupTool = DrawingTool.ERASER
+                                    openPopupTool = null
                                 }
                             }
                         )
@@ -2501,26 +2660,15 @@ private fun PresentationEditorScreen(
                                     )
                                 }
                                 if (eraserMode == EraserMode.PIXEL) {
-                                    val eraserDisplayVal = (pixelEraserRadiusRatio * 1000f).toInt()
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("Boyut", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(46.dp))
-                                        Slider(
-                                            value = pixelEraserRadiusRatio,
-                                            onValueChange = { pixelEraserRadiusRatio = it },
-                                            valueRange = 0.008f..0.065f,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Surface(color = Color(0xFFFEF2F2), shape = RoundedCornerShape(8.dp)) {
-                                            Text(
-                                                "$eraserDisplayVal",
-                                                color = Color(0xFFDC2626),
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 12.sp,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                            )
-                                        }
-                                    }
+                                    val eraserRange = 0.005f..0.100f
+                                    ThicknessSliderRow(
+                                        label = "Boyut",
+                                        value = pixelEraserRadiusRatio,
+                                        range = eraserRange,
+                                        onValueChange = { pixelEraserRadiusRatio = it },
+                                        accentColor = Color(0xFFDC2626),
+                                        accentSoftColor = Color(0xFFFEF2F2)
+                                    )
                                 }
                                 HorizontalDivider(color = Hairline)
                                 TextButton(
@@ -2628,7 +2776,7 @@ private fun PresentationEditorScreen(
                         val widthDots: @Composable () -> Unit = {
                             quickWidths.take(quickWidthCount).forEach { wVal ->
                                 val isSel = kotlin.math.abs(penWidthRatio - wVal) < 0.0005f
-                                val dotSizeDp = (5f + (wVal / 0.015f) * 11f).coerceIn(5f, 16f).dp
+                                val dotSizeDp = (5f + (wVal / 0.030f) * 12f).coerceIn(5f, 17f).dp
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
@@ -2766,7 +2914,7 @@ private fun PresentationEditorScreen(
                     }
 
                     val shownZoom = if (scrollMode == PageScrollMode.VERTICAL_SCROLL) verticalZoomScale else currentZoom
-                    if (shownZoom > 1.05f) {
+                    if (kotlin.math.abs(shownZoom - 1f) > 0.04f) {
                         if (isVertical) {
                             Surface(
                                 color = AccentBlueSoft,
@@ -2835,7 +2983,7 @@ private fun PresentationEditorScreen(
                     }
                 }
             } else {
-                Surface(color = CardBg, modifier = Modifier.width(64.dp).fillMaxHeight()) {
+                Surface(color = CardBg, modifier = Modifier.width(74.dp).fillMaxHeight()) {
                     Row(modifier = Modifier.fillMaxSize()) {
                         if (dock == ToolbarDockPosition.RIGHT) {
                             Box(Modifier.fillMaxHeight().width(1.dp).background(Hairline))
@@ -3163,7 +3311,7 @@ private fun PresentationEditorScreen(
                                                 val centroidX = focusWinX - stageOriginWinX
                                                 val centroidY = focusWinY - stageOriginWinY
                                                 val prevZoom = verticalZoomScale
-                                                val nextZoom = (prevZoom * scaleFactor).coerceIn(1f, 4f)
+                                                val nextZoom = (prevZoom * scaleFactor).coerceIn(0.75f, 4f)
                                                 val factor = nextZoom / prevZoom
 
                                                 if (nextZoom <= 1.02f) {
@@ -3576,31 +3724,18 @@ private fun PresentationEditorScreen(
                     }
 
                     if (quickWidthCount > 0) {
+                        val quickPenRange = 0.0008f..0.030f
                         (0 until quickWidthCount).forEach { idx ->
                             val wVal = quickWidths[idx]
-                            val disp = (wVal * 1000f).toInt()
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("${idx + 1}.", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = TextSecondary, modifier = Modifier.width(20.dp))
-                                Slider(
-                                    value = wVal,
-                                    onValueChange = { newVal ->
-                                        quickWidths[idx] = newVal
-                                        store.setQuickWidths(quickWidths.toList())
-                                    },
-                                    valueRange = 0.001f..0.015f,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Surface(color = AccentBlueSoft, shape = RoundedCornerShape(8.dp)) {
-                                    Text(
-                                        "$disp",
-                                        color = AccentBlue,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
+                            ThicknessSliderRow(
+                                label = "${idx + 1}. Kalınlık",
+                                value = wVal,
+                                range = quickPenRange,
+                                onValueChange = { newVal ->
+                                    quickWidths[idx] = newVal
+                                    store.setQuickWidths(quickWidths.toList())
                                 }
-                            }
+                            )
                         }
                     }
                 }
@@ -3677,6 +3812,103 @@ private fun PresentationEditorScreen(
     }
 }
 
+private fun widthToScale100(value: Float, range: ClosedFloatingPointRange<Float>): Int {
+    val span = (range.endInclusive - range.start).coerceAtLeast(0.0001f)
+    val norm = ((value - range.start) / span).coerceIn(0f, 1f)
+    return (1 + (norm * 99f).roundToInt()).coerceIn(1, 100)
+}
+
+private fun scale100ToWidth(step: Int, range: ClosedFloatingPointRange<Float>): Float {
+    val clamped = step.coerceIn(1, 100)
+    val norm = (clamped - 1) / 99f
+    return range.start + norm * (range.endInclusive - range.start)
+}
+
+@Composable
+private fun ThicknessSliderRow(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    enabled: Boolean = true,
+    autoBadgeText: String? = null,
+    accentColor: Color = AccentBlue,
+    accentSoftColor: Color = AccentBlueSoft
+) {
+    val step = widthToScale100(value, range)
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(label, color = TextSecondary, fontSize = 12.sp)
+            Surface(color = accentSoftColor, shape = RoundedCornerShape(8.dp)) {
+                Text(
+                    text = autoBadgeText ?: "$step",
+                    color = accentColor,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Surface(
+                color = if (enabled && step > 1) AppBg else Color.Transparent,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, Hairline),
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = enabled && step > 1) {
+                        onValueChange(scale100ToWidth(step - 1, range))
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Default.Remove,
+                        contentDescription = "Azalt",
+                        tint = if (enabled && step > 1) TextPrimary else TextSecondary.copy(alpha = 0.35f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Slider(
+                value = value.coerceIn(range.start, range.endInclusive),
+                onValueChange = onValueChange,
+                valueRange = range,
+                enabled = enabled,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                color = if (enabled && step < 100) AppBg else Color.Transparent,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, Hairline),
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = enabled && step < 100) {
+                        onValueChange(scale100ToWidth(step + 1, range))
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Default.Add,
+                        contentDescription = "Artır",
+                        tint = if (enabled && step < 100) TextPrimary else TextSecondary.copy(alpha = 0.35f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun PenStylePopupContent(
     title: String,
@@ -3743,28 +3975,15 @@ private fun PenStylePopupContent(
             }
         }
 
-        val widthDisplay = (widthValue * 1000f).toInt()
         val isAutoActive = autoTextSize == true
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Kalınlık", color = TextSecondary, fontSize = 12.sp, modifier = Modifier.width(54.dp))
-            Slider(
-                value = widthValue,
-                onValueChange = onWidthChange,
-                valueRange = widthRange,
-                enabled = !isAutoActive,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(6.dp))
-            Surface(color = AccentBlueSoft, shape = RoundedCornerShape(8.dp)) {
-                Text(
-                    if (isAutoActive) "Oto" else "$widthDisplay",
-                    color = AccentBlue,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-            }
-        }
+        ThicknessSliderRow(
+            label = "Kalınlık",
+            value = widthValue,
+            range = widthRange,
+            onValueChange = onWidthChange,
+            enabled = !isAutoActive,
+            autoBadgeText = if (isAutoActive) "Oto" else null
+        )
 
         if (autoTextSize != null && onAutoTextSizeChange != null) {
             Row(
@@ -3829,12 +4048,15 @@ private fun ToolButton(
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) AccentBlueSoft else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .padding(horizontal = 6.dp, vertical = 5.dp)
     ) {
         Icon(icon, contentDescription = label, tint = iconTint, modifier = Modifier.size(20.dp))
         Text(
             label,
             fontSize = 10.sp,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = if (selected) AccentBlue else TextSecondary
         )
