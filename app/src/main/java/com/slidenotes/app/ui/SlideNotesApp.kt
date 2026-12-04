@@ -65,7 +65,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.math.roundToInt
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.slidenotes.app.BuildConfig
+import com.slidenotes.app.IncomingDocumentRequest
 import com.slidenotes.app.model.*
 import com.slidenotes.app.parser.PresentationLoader
 import com.slidenotes.app.renderer.SlideBitmapCache
@@ -77,6 +81,7 @@ import com.slidenotes.app.update.UpdateChecker
 import com.slidenotes.app.update.UpdateInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -157,8 +162,21 @@ private val TAPE_COLORS = listOf(
     0xFF334155.toInt()  // Slate Dark
 )
 
+private data class PendingExternalImport(
+    val documentId: String,
+    val defaultTitle: String,
+    val format: PresentationFormat,
+    val slideCount: Int,
+    val pendingFilePath: String,
+    val sourceUriString: String,
+    val suggestedFolderId: String?
+)
+
 @Composable
-fun SlideNotesApp(incomingUri: Uri?) {
+fun SlideNotesApp(
+    incomingRequest: IncomingDocumentRequest? = null,
+    onConsumeIncomingRequest: (Long) -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val store = remember { AnnotationStore(context) }
@@ -166,6 +184,11 @@ fun SlideNotesApp(incomingUri: Uri?) {
     // Multi-document Tabs state! activeTabIndex == -1 means Home Library screen
     val openTabs = remember { mutableStateListOf<Presentation>() }
     var activeTabIndex by remember { mutableIntStateOf(-1) }
+
+    // Tracks external files (e.g. from WhatsApp) opened in preview before "Nota Ekle"
+    val unsavedExternalDocs = remember { mutableStateMapOf<String, PendingExternalImport>() }
+    var importDialogTarget by remember { mutableStateOf<PendingExternalImport?>(null) }
+    var importNoticeMessage by remember { mutableStateOf<String?>(null) }
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -303,6 +326,27 @@ fun SlideNotesApp(incomingUri: Uri?) {
         folders = store.loadFolders()
     }
 
+    // Refresh library whenever app resumes (e.g. after adding a file from another task)
+    DisposableEffect(context) {
+        val owner = context as? LifecycleOwner
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshLibrary()
+            }
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose {
+            owner?.lifecycle?.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(importNoticeMessage) {
+        if (importNoticeMessage != null) {
+            delay(3000)
+            importNoticeMessage = null
+        }
+    }
+
     fun generateAndSaveCoverThumb(pres: Presentation) {
         val firstSlide = pres.slides.firstOrNull() ?: return
         val firstImages = store.loadAnnotations(pres.id)?.imagesBySlide?.get(0).orEmpty()
@@ -327,20 +371,30 @@ fun SlideNotesApp(incomingUri: Uri?) {
         }
     }
 
-    fun openPresentationInTab(pres: Presentation) {
+    fun openPresentationInTab(pres: Presentation, saveCoverThumb: Boolean = true) {
         val existingIdx = openTabs.indexOfFirst { it.id == pres.id }
         if (existingIdx >= 0) {
+            if (openTabs[existingIdx].title != pres.title) {
+                openTabs[existingIdx] = openTabs[existingIdx].copy(title = pres.title)
+            }
             activeTabIndex = existingIdx
         } else {
             openTabs.add(pres)
             activeTabIndex = openTabs.lastIndex
         }
-        generateAndSaveCoverThumb(pres)
+        if (saveCoverThumb) {
+            generateAndSaveCoverThumb(pres)
+        }
     }
 
     fun closeTab(index: Int) {
         if (index !in openTabs.indices) return
-        openTabs.removeAt(index)
+        val removed = openTabs.removeAt(index)
+        unsavedExternalDocs.remove(removed.id)?.let { pending ->
+            scope.launch(Dispatchers.IO) {
+                store.deletePendingImportFile(pending.pendingFilePath)
+            }
+        }
         activeTabIndex = when {
             openTabs.isEmpty() -> -1
             activeTabIndex == index -> (index - 1).coerceAtLeast(0)
@@ -350,7 +404,140 @@ fun SlideNotesApp(incomingUri: Uri?) {
         refreshLibrary()
     }
 
-    fun openFromUri(uri: Uri, targetFolderId: String? = selectedFolderId) {
+    fun commitExternalImport(
+        pending: PendingExternalImport,
+        chosenTitle: String,
+        chosenFolderId: String?
+    ) {
+        val cleanTitle = chosenTitle.trim().ifBlank { pending.defaultTitle }
+        scope.launch {
+            isLoading = true
+            errorMessage = null
+            try {
+                val savedFile = withContext(Dispatchers.IO) {
+                    store.commitPendingImportFile(
+                        documentId = pending.documentId,
+                        format = pending.format,
+                        pendingFilePath = pending.pendingFilePath
+                    )
+                } ?: throw IllegalStateException("Dosya uygulama içine kopyalanamadı.")
+
+                val savedUriString = Uri.fromFile(savedFile).toString()
+                store.recordRecentDocument(
+                    doc = RecentDocument(
+                        documentId = pending.documentId,
+                        title = cleanTitle,
+                        uriString = savedUriString,
+                        format = pending.format.name,
+                        slideCount = pending.slideCount,
+                        lastOpenedEpochMs = System.currentTimeMillis(),
+                        hasAnnotations = store.hasAnnotations(pending.documentId),
+                        folderId = chosenFolderId,
+                        localFilePath = savedFile.absolutePath,
+                        isTrashed = false,
+                        trashedAtEpochMs = null
+                    ),
+                    preserveFolderIfNull = false
+                )
+
+                unsavedExternalDocs.remove(pending.documentId)
+                importDialogTarget = null
+
+                val tabIdx = openTabs.indexOfFirst { it.id == pending.documentId }
+                if (tabIdx >= 0) {
+                    val updatedTab = openTabs[tabIdx].copy(
+                        title = cleanTitle,
+                        sourceUri = savedUriString
+                    )
+                    openTabs[tabIdx] = updatedTab
+                    generateAndSaveCoverThumb(updatedTab)
+                }
+                refreshLibrary()
+                importNoticeMessage = "\"$cleanTitle\" notlarınıza eklendi."
+            } catch (e: Exception) {
+                errorMessage = e.message ?: "Belge notlara eklenirken bir hata oluştu."
+            } finally {
+                isLoading = false
+            }
+        }
+    }
+
+    /**
+     * Opens a file coming from an external app (e.g. WhatsApp, Telegram, Files via ACTION_VIEW / ACTION_SEND).
+     * Stages the bytes locally and prompts "Nota Ekle" if not yet saved permanently in SlideNotes.
+     */
+    fun openExternalIncomingUri(uri: Uri) {
+        scope.launch {
+            isLoading = true
+            errorMessage = null
+            try {
+                val fileName = resolveDisplayName(context, uri)
+                val (loaded, rawBytes) = withContext(Dispatchers.IO) {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Dosya açılamadı.")
+                    val pres = PresentationLoader.loadFromBytes(
+                        bytes = bytes,
+                        fileName = fileName,
+                        sourceUri = uri.toString(),
+                        pdfCacheDir = store.pdfCacheDir
+                    )
+                    pres to bytes
+                }
+
+                val existingDoc = store.loadRecentDocuments().firstOrNull { it.documentId == loaded.id }
+                if (existingDoc != null &&
+                    !existingDoc.isTrashed &&
+                    store.hasImportedDocumentFile(loaded.id, loaded.format.name)
+                ) {
+                    val localFile = store.getImportedDocumentFile(loaded.id, loaded.format.name)
+                    val savedPres = loaded.copy(
+                        title = existingDoc.title,
+                        sourceUri = localFile?.let { Uri.fromFile(it).toString() } ?: existingDoc.uriString
+                    )
+                    store.recordRecentDocument(
+                        existingDoc.copy(
+                            lastOpenedEpochMs = System.currentTimeMillis(),
+                            localFilePath = localFile?.absolutePath ?: existingDoc.localFilePath,
+                            slideCount = loaded.slides.size,
+                            hasAnnotations = store.hasAnnotations(loaded.id)
+                        )
+                    )
+                    unsavedExternalDocs.remove(loaded.id)
+                    refreshLibrary()
+                    openPresentationInTab(savedPres)
+                    importNoticeMessage = "\"${existingDoc.title}\" zaten notlarınızda kayıtlı."
+                } else {
+                    val stagedFile = withContext(Dispatchers.IO) {
+                        store.stagePendingImportFile(loaded.id, loaded.format, rawBytes)
+                    }
+                    val defaultTitle = existingDoc?.title?.takeIf { it.isNotBlank() } ?: loaded.title
+                    val suggestedFolderId = existingDoc?.folderId ?: selectedFolderId
+                    val pending = PendingExternalImport(
+                        documentId = loaded.id,
+                        defaultTitle = defaultTitle,
+                        format = loaded.format,
+                        slideCount = loaded.slides.size,
+                        pendingFilePath = stagedFile.absolutePath,
+                        sourceUriString = uri.toString(),
+                        suggestedFolderId = suggestedFolderId
+                    )
+                    unsavedExternalDocs[loaded.id] = pending
+                    openPresentationInTab(loaded.copy(title = defaultTitle), saveCoverThumb = false)
+                    importDialogTarget = pending
+                }
+            } catch (e: Exception) {
+                errorMessage = e.message ?: "Harici belge açılırken bir hata oluştu."
+            } finally {
+                isLoading = false
+            }
+        }
+    }
+
+    /**
+     * Opens a document chosen via the in-app "Dosya Aç" picker and saves a permanent local copy
+     * inside app-private storage so it always opens directly from SlideNotes.
+     */
+    fun openFromInAppPicker(uri: Uri, targetFolderId: String? = selectedFolderId) {
         scope.launch {
             isLoading = true
             errorMessage = null
@@ -363,26 +550,42 @@ fun SlideNotesApp(incomingUri: Uri?) {
                 } catch (_: Exception) {
                 }
                 val fileName = resolveDisplayName(context, uri)
-                val loaded = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        PresentationLoader.load(
-                            inputStream = stream,
-                            fileName = fileName,
-                            sourceUri = uri.toString(),
-                            pdfCacheDir = store.pdfCacheDir
+                val (loaded, savedFile) = withContext(Dispatchers.IO) {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Dosya açılamadı.")
+                    val pres = PresentationLoader.loadFromBytes(
+                        bytes = bytes,
+                        fileName = fileName,
+                        sourceUri = uri.toString(),
+                        pdfCacheDir = store.pdfCacheDir
+                    )
+                    val importedFile = store.saveImportedDocumentFile(pres.id, pres.format, bytes)
+                    val finalPres = if (pres.format == PresentationFormat.PDF) {
+                        pres.copy(
+                            sourceUri = Uri.fromFile(importedFile).toString(),
+                            pdfCachePath = importedFile.absolutePath
                         )
-                    } ?: throw IllegalStateException("Dosya açılamadı.")
+                    } else {
+                        pres.copy(sourceUri = Uri.fromFile(importedFile).toString())
+                    }
+                    finalPres to importedFile
+                }
+                unsavedExternalDocs.remove(loaded.id)?.let { pending ->
+                    scope.launch(Dispatchers.IO) { store.deletePendingImportFile(pending.pendingFilePath) }
                 }
                 store.recordRecentDocument(
                     RecentDocument(
                         documentId = loaded.id,
                         title = loaded.title,
-                        uriString = uri.toString(),
+                        uriString = Uri.fromFile(savedFile).toString(),
                         format = loaded.format.name,
                         slideCount = loaded.slides.size,
                         lastOpenedEpochMs = System.currentTimeMillis(),
                         hasAnnotations = store.hasAnnotations(loaded.id),
-                        folderId = targetFolderId
+                        folderId = targetFolderId,
+                        localFilePath = savedFile.absolutePath,
+                        isTrashed = false,
+                        trashedAtEpochMs = null
                     )
                 )
                 refreshLibrary()
@@ -395,17 +598,119 @@ fun SlideNotesApp(incomingUri: Uri?) {
         }
     }
 
-    LaunchedEffect(incomingUri) {
-        if (incomingUri != null) {
-            openFromUri(incomingUri)
+    /**
+     * Opens a saved document from the Home Library. Prefers the app-local imported copy so
+     * files originally received on WhatsApp open directly without external permissions.
+     */
+    fun openRecentDocument(doc: RecentDocument) {
+        when {
+            doc.uriString == "demo://builtin" -> {
+                openPresentationInTab(PresentationLoader.createDemoPresentation())
+            }
+            doc.uriString.startsWith("blank://") -> {
+                val saved = store.loadAnnotations(doc.documentId)
+                val savedPages = saved?.totalNotePages ?: doc.slideCount
+                val templates = saved?.notePageTemplates.orEmpty()
+                val orient = saved?.noteOrientation ?: PageOrientation.PORTRAIT
+                openPresentationInTab(
+                    PresentationLoader.createBlankNotebook(
+                        documentId = doc.documentId,
+                        title = doc.title,
+                        pageCount = savedPages.coerceAtLeast(1),
+                        pageTemplates = templates,
+                        orientation = orient
+                    )
+                )
+            }
+            else -> {
+                scope.launch {
+                    isLoading = true
+                    errorMessage = null
+                    try {
+                        val (loaded, resolvedLocalFile) = withContext(Dispatchers.IO) {
+                            val localFile = store.getReadableLocalFile(doc)
+                            if (localFile != null && localFile.exists()) {
+                                // Migrate legacy pdf_cache files into permanent imported_docs
+                                val effectiveFile = if (localFile.parentFile?.canonicalPath == store.pdfCacheDir.canonicalPath) {
+                                    store.saveImportedDocumentFile(
+                                        documentId = doc.documentId,
+                                        format = PresentationFormat.PDF,
+                                        bytes = localFile.readBytes()
+                                    )
+                                } else {
+                                    localFile
+                                }
+                                val pres = PresentationLoader.loadFromFile(
+                                    file = effectiveFile,
+                                    displayTitle = doc.title,
+                                    sourceUri = Uri.fromFile(effectiveFile).toString(),
+                                    pdfCacheDir = store.pdfCacheDir
+                                )
+                                pres to effectiveFile
+                            } else {
+                                // Legacy entry from before local-copy support: try original URI & migrate if readable
+                                val parsedUri = Uri.parse(doc.uriString)
+                                val bytes = context.contentResolver.openInputStream(parsedUri)?.use { it.readBytes() }
+                                    ?: throw SecurityException("Dosya erişim izni yok.")
+                                val pres = PresentationLoader.loadFromBytes(
+                                    bytes = bytes,
+                                    fileName = doc.title,
+                                    sourceUri = doc.uriString,
+                                    pdfCacheDir = store.pdfCacheDir,
+                                    overrideTitle = doc.title
+                                )
+                                val importedFile = store.saveImportedDocumentFile(pres.id, pres.format, bytes)
+                                val finalPres = if (pres.format == PresentationFormat.PDF) {
+                                    pres.copy(
+                                        sourceUri = Uri.fromFile(importedFile).toString(),
+                                        pdfCachePath = importedFile.absolutePath
+                                    )
+                                } else {
+                                    pres.copy(sourceUri = Uri.fromFile(importedFile).toString())
+                                }
+                                finalPres to importedFile
+                            }
+                        }
+
+                        store.recordRecentDocument(
+                            doc.copy(
+                                uriString = Uri.fromFile(resolvedLocalFile).toString(),
+                                localFilePath = resolvedLocalFile.absolutePath,
+                                slideCount = loaded.slides.size,
+                                lastOpenedEpochMs = System.currentTimeMillis(),
+                                hasAnnotations = store.hasAnnotations(loaded.id)
+                            )
+                        )
+                        refreshLibrary()
+                        openPresentationInTab(loaded)
+                    } catch (e: SecurityException) {
+                        errorMessage = "Bu dosyanın erişim izni sona ermiş. Dosyayı WhatsApp veya Dosyalar'dan tekrar SlideNotes ile açıp 'Nota Ekle' seçeneğine dokunun."
+                    } catch (e: Exception) {
+                        val msg = e.message.orEmpty()
+                        errorMessage = if (msg.contains("Permission", ignoreCase = true) || msg.contains("ENOENT", ignoreCase = true)) {
+                            "Bu dosyaya erişilemiyor. Dosyayı WhatsApp veya Dosyalar'dan tekrar SlideNotes ile açıp 'Nota Ekle' seçeneğine dokunun."
+                        } else {
+                            msg.ifBlank { "Belge açılırken bir hata oluştu." }
+                        }
+                    } finally {
+                        isLoading = false
+                    }
+                }
+            }
         }
+    }
+
+    LaunchedEffect(incomingRequest?.requestId) {
+        val req = incomingRequest ?: return@LaunchedEffect
+        onConsumeIncomingRequest(req.requestId)
+        openExternalIncomingUri(req.uri)
     }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            openFromUri(uri, selectedFolderId)
+            openFromInAppPicker(uri, selectedFolderId)
         }
     }
 
@@ -444,6 +749,7 @@ fun SlideNotesApp(incomingUri: Uri?) {
     CompositionLocalProvider(LocalUiPalette provides palette) {
         MaterialTheme(colorScheme = colorScheme) {
             Surface(modifier = Modifier.fillMaxSize(), color = AppBg) {
+                Box(modifier = Modifier.fillMaxSize()) {
                 val activePres = openTabs.getOrNull(activeTabIndex)
                 if (activePres == null) {
                     HomeLibraryScreen(
@@ -542,29 +848,7 @@ fun SlideNotesApp(incomingUri: Uri?) {
                             openPresentationInTab(PresentationLoader.createDemoPresentation())
                         },
                         onOpenRecent = { doc ->
-                            when {
-                                doc.uriString == "demo://builtin" -> {
-                                    openPresentationInTab(PresentationLoader.createDemoPresentation())
-                                }
-                                doc.uriString.startsWith("blank://") -> {
-                                    val saved = store.loadAnnotations(doc.documentId)
-                                    val savedPages = saved?.totalNotePages ?: doc.slideCount
-                                    val templates = saved?.notePageTemplates.orEmpty()
-                                    val orient = saved?.noteOrientation ?: PageOrientation.PORTRAIT
-                                    openPresentationInTab(
-                                        PresentationLoader.createBlankNotebook(
-                                            documentId = doc.documentId,
-                                            title = doc.title,
-                                            pageCount = savedPages.coerceAtLeast(1),
-                                            pageTemplates = templates,
-                                            orientation = orient
-                                        )
-                                    )
-                                }
-                                else -> {
-                                    openFromUri(Uri.parse(doc.uriString), doc.folderId)
-                                }
-                            }
+                            openRecentDocument(doc)
                         },
                         onMoveToTrash = { doc ->
                             val openIdx = openTabs.indexOfFirst { it.id == doc.documentId }
@@ -607,6 +891,7 @@ fun SlideNotesApp(incomingUri: Uri?) {
                         onOpenDriveSync = { showDriveDialog = true }
                     )
                 } else {
+                    val pendingForActive = unsavedExternalDocs[activePres.id]
                     key(activePres.id) {
                         PresentationEditorScreen(
                             presentation = activePres,
@@ -623,9 +908,97 @@ fun SlideNotesApp(incomingUri: Uri?) {
                             onToggleDarkMode = {
                                 isDarkMode = !isDarkMode
                                 store.setDarkMode(isDarkMode)
+                            },
+                            isUnsavedExternalDoc = pendingForActive != null,
+                            onRequestAddToNotes = {
+                                pendingForActive?.let { importDialogTarget = it }
                             }
                         )
                     }
+                }
+
+                // Loading indicator when opening a document while already in Editor
+                if (isLoading && activePres != null) {
+                    Surface(
+                        color = palette.cardBg,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, palette.hairline),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 56.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Belge açılıyor...", color = palette.textPrimary, fontSize = 13.sp)
+                        }
+                    }
+                }
+
+                // Dismissible error banner when an external open fails while in Editor
+                if (errorMessage != null && activePres != null) {
+                    Surface(
+                        color = Color(0xFFFEF2F2),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 56.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                        ) {
+                            Text(
+                                text = errorMessage!!,
+                                color = Color(0xFFB91C1C),
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            IconButton(
+                                onClick = { errorMessage = null },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Kapat", tint = Color(0xFFB91C1C), modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
+                // Brief confirmation toast when a document is added to notes
+                importNoticeMessage?.let { notice ->
+                    Surface(
+                        color = Color(0xFF111827),
+                        contentColor = Color.White,
+                        shape = RoundedCornerShape(24.dp),
+                        shadowElevation = 8.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 22.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = Color(0xFF4ADE80),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(notice, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
                 }
             }
 
@@ -829,8 +1202,275 @@ fun SlideNotesApp(incomingUri: Uri?) {
                     }
                 )
             }
+
+            importDialogTarget?.let { pending ->
+                AddExternalDocumentDialog(
+                    pending = pending,
+                    folders = folders,
+                    onCreateFolder = { name, colorArgb ->
+                        val created = store.createFolder(name, colorArgb, null)
+                        refreshLibrary()
+                        created
+                    },
+                    onConfirmAdd = { chosenTitle, chosenFolderId ->
+                        commitExternalImport(pending, chosenTitle, chosenFolderId)
+                    },
+                    onViewOnly = {
+                        importDialogTarget = null
+                    }
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun AddExternalDocumentDialog(
+    pending: PendingExternalImport,
+    folders: List<NoteFolder>,
+    onCreateFolder: (name: String, colorArgb: Int) -> NoteFolder,
+    onConfirmAdd: (title: String, folderId: String?) -> Unit,
+    onViewOnly: () -> Unit
+) {
+    val palette = LocalUiPalette.current
+    var title by remember(pending.documentId) { mutableStateOf(pending.defaultTitle) }
+    var chosenFolderId by remember(pending.documentId) { mutableStateOf(pending.suggestedFolderId) }
+    var showNewFolderRow by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+
+    val formatLabel = pending.format.name
+    val pageUnit = if (pending.format == PresentationFormat.PDF) "sayfa" else "slayt"
+
+    AlertDialog(
+        onDismissRequest = onViewOnly,
+        icon = {
+            Icon(
+                Icons.Default.LibraryAdd,
+                contentDescription = null,
+                tint = palette.accentBlue
+            )
+        },
+        title = {
+            Text(
+                text = "Nota Ekle",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 18.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    color = palette.accentBlueSoft,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Description,
+                            contentDescription = null,
+                            tint = palette.accentBlue,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "$formatLabel • ${pending.slideCount} $pageUnit",
+                            color = palette.accentBlue,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Dosya SlideNotes içine kopyalanır; artık WhatsApp'a dönmeden doğrudan uygulamadan açabilirsiniz.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    lineHeight = 17.sp
+                )
+
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Belge adı") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Klasör seçin",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = palette.textPrimary
+                    )
+                    TextButton(
+                        onClick = { showNewFolderRow = !showNewFolderRow },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            if (showNewFolderRow) "Vazgeç" else "+ Yeni Klasör",
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                if (showNewFolderRow) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = newFolderName,
+                            onValueChange = { newFolderName = it },
+                            placeholder = { Text("Klasör adı", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                if (newFolderName.isNotBlank()) {
+                                    val created = onCreateFolder(newFolderName.trim(), 0xFF2563EB.toInt())
+                                    chosenFolderId = created.id
+                                    newFolderName = ""
+                                    showNewFolderRow = false
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text("Ekle", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 210.dp)
+                ) {
+                    item {
+                        val isRootSelected = chosenFolderId == null
+                        Surface(
+                            color = if (isRootSelected) palette.accentBlueSoft else palette.appBg,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (isRootSelected) 1.5.dp else 1.dp,
+                                color = if (isRootSelected) palette.accentBlue else palette.hairline
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { chosenFolderId = null }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Home,
+                                    contentDescription = null,
+                                    tint = if (isRootSelected) palette.accentBlue else palette.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = "Ana Klasör",
+                                    color = if (isRootSelected) palette.accentBlue else palette.textPrimary,
+                                    fontWeight = if (isRootSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isRootSelected) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = palette.accentBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    items(folders, key = { it.id }) { folder ->
+                        val isSelected = chosenFolderId == folder.id
+                        val parentName = folders.firstOrNull { it.id == folder.parentFolderId }?.name
+                        Surface(
+                            color = if (isSelected) palette.accentBlueSoft else palette.appBg,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) palette.accentBlue else palette.hairline
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { chosenFolderId = folder.id }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Folder,
+                                    contentDescription = null,
+                                    tint = Color(folder.colorArgb),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = folder.name,
+                                        color = if (isSelected) palette.accentBlue else palette.textPrimary,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (parentName != null) {
+                                        Text(
+                                            text = "$parentName içinde",
+                                            color = palette.textSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = palette.accentBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmAdd(title, chosenFolderId) },
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue)
+            ) {
+                Icon(Icons.Default.LibraryAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Nota Ekle")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onViewOnly) {
+                Text("Sadece Görüntüle")
+            }
+        }
+    )
 }
 
 private data class EditorSnapshot(
@@ -854,7 +1494,9 @@ private fun PresentationEditorScreen(
     onOpenHomeLibrary: () -> Unit,
     store: AnnotationStore,
     isDarkMode: Boolean,
-    onToggleDarkMode: () -> Unit
+    onToggleDarkMode: () -> Unit,
+    isUnsavedExternalDoc: Boolean = false,
+    onRequestAddToNotes: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1458,6 +2100,58 @@ private fun PresentationEditorScreen(
                     }
                 }
                 HorizontalDivider(color = Hairline, thickness = 1.dp)
+            }
+        }
+
+        if (isUnsavedExternalDoc) {
+            Surface(
+                color = AccentBlueSoft,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.LibraryAdd,
+                            contentDescription = null,
+                            tint = AccentBlue,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Bu dosya henüz notlarınıza eklenmedi — kalıcı erişim için kaydedin",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                persistNow()
+                                onRequestAddToNotes()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Nota Ekle", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    HorizontalDivider(color = Hairline, thickness = 1.dp)
+                }
             }
         }
 
@@ -3149,11 +3843,14 @@ private fun ToolButton(
 
 private fun resolveDisplayName(context: Context, uri: Uri): String {
     if (uri.scheme == "content") {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val name = cursor.getString(0)
-                if (!name.isNullOrBlank()) return name
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val name = cursor.getString(0)
+                    if (!name.isNullOrBlank()) return name
+                }
             }
+        } catch (_: Exception) {
         }
     }
     return uri.lastPathSegment?.substringAfterLast('/') ?: "Belge.pptx"

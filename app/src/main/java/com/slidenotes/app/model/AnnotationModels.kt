@@ -157,6 +157,8 @@ data class RecentDocument(
     val folderId: String? = null,
     /** Local PNG thumbnail of page 0 for Home screen cover preview */
     val thumbnailPath: String? = null,
+    /** App-private imported copy of the document so it opens directly without WhatsApp / external URI permissions */
+    val localFilePath: String? = null,
     /** Soft-delete flag: moved to Trash Bin before permanent deletion */
     val isTrashed: Boolean = false,
     val trashedAtEpochMs: Long? = null

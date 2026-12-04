@@ -29,6 +29,8 @@ class AnnotationStore(context: Context) {
     private val prefs = context.getSharedPreferences("slidenotes_prefs", Context.MODE_PRIVATE)
     private val annotationsDir = File(context.filesDir, "annotations").apply { mkdirs() }
     val pdfCacheDir: File = File(context.filesDir, "pdf_cache").apply { mkdirs() }
+    val importedDocsDir: File = File(context.filesDir, "imported_docs").apply { mkdirs() }
+    val pendingImportsDir: File = File(context.cacheDir, "pending_imports").apply { mkdirs() }
     val userImagesDir: File = File(context.filesDir, "user_images").apply { mkdirs() }
     private val docThumbsDir: File = File(context.filesDir, "doc_thumbs").apply { mkdirs() }
     private val recentFile = File(context.filesDir, "recent_documents.json")
@@ -384,13 +386,141 @@ class AnnotationStore(context: Context) {
         }
     }
 
-    fun recordRecentDocument(doc: RecentDocument) {
+    // ─── LOCAL IMPORTED DOCUMENT STORAGE (OFFLINE / WHATSAPP SAFE) ───
+
+    fun fileExtensionFor(format: PresentationFormat): String = when (format) {
+        PresentationFormat.PDF -> "pdf"
+        PresentationFormat.PPT -> "ppt"
+        PresentationFormat.PPTX -> "pptx"
+        PresentationFormat.NOTE -> "note"
+    }
+
+    private fun fileExtensionForName(formatName: String?): String? = when (formatName?.uppercase()) {
+        "PDF" -> "pdf"
+        "PPT" -> "ppt"
+        "PPTX" -> "pptx"
+        else -> null
+    }
+
+    /**
+     * Stages bytes from a temporary external URI (e.g. WhatsApp ACTION_VIEW / ACTION_SEND)
+     * in cacheDir so the user can still choose "Nota Ekle" later even after the external
+     * ContentProvider permission expires.
+     */
+    fun stagePendingImportFile(documentId: String, format: PresentationFormat, bytes: ByteArray): File {
+        pendingImportsDir.mkdirs()
+        val ext = fileExtensionFor(format)
+        val outFile = File(pendingImportsDir, "$documentId.$ext")
+        if (!outFile.exists() || outFile.length() != bytes.size.toLong()) {
+            outFile.writeBytes(bytes)
+        }
+        return outFile
+    }
+
+    fun deletePendingImportFile(filePath: String?) {
+        if (filePath.isNullOrBlank()) return
+        try {
+            val file = File(filePath)
+            if (file.parentFile?.canonicalPath == pendingImportsDir.canonicalPath) {
+                file.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Permanently saves a local copy of a PPTX/PPT/PDF inside app-private storage so the
+     * document can always be opened directly from SlideNotes without external URI permissions.
+     */
+    fun saveImportedDocumentFile(documentId: String, format: PresentationFormat, bytes: ByteArray): File {
+        importedDocsDir.mkdirs()
+        val ext = fileExtensionFor(format)
+        val outFile = File(importedDocsDir, "$documentId.$ext")
+        if (!outFile.exists() || outFile.length() != bytes.size.toLong()) {
+            outFile.writeBytes(bytes)
+        }
+        return outFile
+    }
+
+    /**
+     * Moves/copies a staged external file into permanent app-private imported_docs storage.
+     */
+    fun commitPendingImportFile(documentId: String, format: PresentationFormat, pendingFilePath: String): File? {
+        return try {
+            importedDocsDir.mkdirs()
+            val source = File(pendingFilePath)
+            if (!source.exists() || !source.isFile) {
+                return getImportedDocumentFile(documentId, format.name)
+            }
+            val ext = fileExtensionFor(format)
+            val dest = File(importedDocsDir, "$documentId.$ext")
+            if (source.canonicalPath != dest.canonicalPath) {
+                source.inputStream().use { input ->
+                    FileOutputStream(dest).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                deletePendingImportFile(pendingFilePath)
+            }
+            dest
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Returns the permanently imported local file in `imported_docs` (does NOT check temporary `pdf_cache`).
+     */
+    fun getImportedDocumentFile(documentId: String, formatName: String? = null): File? {
+        val preferredExt = fileExtensionForName(formatName)
+        if (preferredExt != null) {
+            val f = File(importedDocsDir, "$documentId.$preferredExt")
+            if (f.exists() && f.isFile && f.length() > 0L) return f
+        }
+        for (ext in listOf("pptx", "ppt", "pdf")) {
+            val f = File(importedDocsDir, "$documentId.$ext")
+            if (f.exists() && f.isFile && f.length() > 0L) return f
+        }
+        return null
+    }
+
+    fun hasImportedDocumentFile(documentId: String, formatName: String? = null): Boolean {
+        return getImportedDocumentFile(documentId, formatName) != null
+    }
+
+    /**
+     * Resolves a readable local copy for a saved RecentDocument (explicit localFilePath,
+     * `imported_docs`, or legacy `pdf_cache` for previously opened PDFs).
+     */
+    fun getReadableLocalFile(doc: RecentDocument): File? {
+        if (!doc.localFilePath.isNullOrBlank()) {
+            val explicit = File(doc.localFilePath)
+            if (explicit.exists() && explicit.isFile && explicit.length() > 0L) return explicit
+        }
+        getImportedDocumentFile(doc.documentId, doc.format)?.let { return it }
+        if (doc.format.equals("PDF", ignoreCase = true)) {
+            val legacyPdf = File(pdfCacheDir, "${doc.documentId}.pdf")
+            if (legacyPdf.exists() && legacyPdf.isFile && legacyPdf.length() > 0L) return legacyPdf
+        }
+        return null
+    }
+
+    private fun deleteImportedDocumentFiles(documentId: String) {
+        for (ext in listOf("pptx", "ppt", "pdf")) {
+            File(importedDocsDir, "$documentId.$ext").delete()
+            File(pendingImportsDir, "$documentId.$ext").delete()
+        }
+        File(pdfCacheDir, "$documentId.pdf").delete()
+    }
+
+    fun recordRecentDocument(doc: RecentDocument, preserveFolderIfNull: Boolean = true) {
         try {
             val existingList = loadRecentDocuments()
             val existingDoc = existingList.firstOrNull { it.documentId == doc.documentId }
             val merged = doc.copy(
-                folderId = doc.folderId ?: existingDoc?.folderId,
-                thumbnailPath = doc.thumbnailPath ?: existingDoc?.thumbnailPath ?: getDocumentThumbnailPath(doc.documentId)
+                folderId = if (preserveFolderIfNull) (doc.folderId ?: existingDoc?.folderId) else doc.folderId,
+                thumbnailPath = doc.thumbnailPath ?: existingDoc?.thumbnailPath ?: getDocumentThumbnailPath(doc.documentId),
+                localFilePath = doc.localFilePath ?: existingDoc?.localFilePath
             )
             val updated = (listOf(merged) + existingList.filterNot { it.documentId == doc.documentId }).take(80)
             recentFile.writeText(json.encodeToString(updated))
@@ -428,6 +558,7 @@ class AnnotationStore(context: Context) {
             recentFile.writeText(json.encodeToString(updated))
             File(annotationsDir, "$documentId.json").delete()
             File(docThumbsDir, "$documentId.png").delete()
+            deleteImportedDocumentFiles(documentId)
         } catch (_: Exception) {
         }
     }
@@ -439,6 +570,7 @@ class AnnotationStore(context: Context) {
             trashed.forEach { doc ->
                 File(annotationsDir, "${doc.documentId}.json").delete()
                 File(docThumbsDir, "${doc.documentId}.png").delete()
+                deleteImportedDocumentFiles(doc.documentId)
             }
             val remaining = all.filterNot { it.isTrashed }
             recentFile.writeText(json.encodeToString(remaining))

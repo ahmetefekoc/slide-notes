@@ -21,11 +21,28 @@ object PresentationLoader {
         pdfCacheDir: File? = null
     ): Presentation {
         val bytes = inputStream.readBytes()
+        return loadFromBytes(
+            bytes = bytes,
+            fileName = fileName,
+            sourceUri = sourceUri,
+            pdfCacheDir = pdfCacheDir
+        )
+    }
+
+    fun loadFromBytes(
+        bytes: ByteArray,
+        fileName: String,
+        sourceUri: String,
+        pdfCacheDir: File? = null,
+        existingPdfFile: File? = null,
+        overrideTitle: String? = null
+    ): Presentation {
         val docId = sha256Short(bytes)
-        val cleanTitle = fileName.substringBeforeLast('.').ifBlank { "Belge" }
+        val cleanTitle = overrideTitle?.takeIf { it.isNotBlank() }
+            ?: fileName.substringBeforeLast('.').ifBlank { "Belge" }
 
         return when {
-            isPdf(bytes) -> loadPdf(bytes, docId, cleanTitle, sourceUri, pdfCacheDir)
+            isPdf(bytes) -> loadPdf(bytes, docId, cleanTitle, sourceUri, pdfCacheDir, existingPdfFile)
             isZip(bytes) -> PptxParser.parse(
                 inputStream = ByteArrayInputStream(bytes),
                 documentId = docId,
@@ -44,24 +61,48 @@ object PresentationLoader {
         }
     }
 
+    fun loadFromFile(
+        file: File,
+        displayTitle: String,
+        sourceUri: String,
+        pdfCacheDir: File? = null
+    ): Presentation {
+        val bytes = file.readBytes()
+        val existingPdf = if (isPdf(bytes)) file else null
+        return loadFromBytes(
+            bytes = bytes,
+            fileName = file.name,
+            sourceUri = sourceUri,
+            pdfCacheDir = pdfCacheDir,
+            existingPdfFile = existingPdf,
+            overrideTitle = displayTitle
+        )
+    }
+
     private fun loadPdf(
         bytes: ByteArray,
         docId: String,
         title: String,
         sourceUri: String,
-        pdfCacheDir: File?
+        pdfCacheDir: File?,
+        existingPdfFile: File? = null
     ): Presentation {
-        val dir = pdfCacheDir ?: throw IllegalStateException("PDF önbellek klasörü bulunamadı.")
-        dir.mkdirs()
-        val cachedFile = File(dir, "$docId.pdf")
-        if (!cachedFile.exists() || cachedFile.length() != bytes.size.toLong()) {
-            cachedFile.writeBytes(bytes)
+        val pdfFile = if (existingPdfFile != null && existingPdfFile.exists() && existingPdfFile.length() == bytes.size.toLong()) {
+            existingPdfFile
+        } else {
+            val dir = pdfCacheDir ?: throw IllegalStateException("PDF önbellek klasörü bulunamadı.")
+            dir.mkdirs()
+            val cachedFile = File(dir, "$docId.pdf")
+            if (!cachedFile.exists() || cachedFile.length() != bytes.size.toLong()) {
+                cachedFile.writeBytes(bytes)
+            }
+            cachedFile
         }
 
         var firstWidth = 595f
         var firstHeight = 842f
         val pageCount: Int
-        ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+        ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
             PdfRenderer(pfd).use { renderer ->
                 pageCount = renderer.pageCount
                 if (pageCount > 0) {
@@ -90,7 +131,7 @@ object PresentationLoader {
             slideHeightPx = firstHeight,
             slideWidthPt = firstWidth,
             slides = slides,
-            pdfCachePath = cachedFile.absolutePath
+            pdfCachePath = pdfFile.absolutePath
         )
     }
 

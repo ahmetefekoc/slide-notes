@@ -226,6 +226,44 @@ class PptxAndAnimationTest {
         assertFalse(UpdateChecker.isNewerVersion("v0.9.9", "1.0.0"))
     }
 
+    @Test
+    fun loadFromFilePreservesCustomTitleAndDeterministicId() {
+        val pptxBytes = buildSamplePptx()
+        val fromStream = PresentationLoader.load(
+            inputStream = ByteArrayInputStream(pptxBytes),
+            fileName = "DOC-20261204-WA0001.pptx",
+            sourceUri = "content://com.whatsapp.provider.media/item/42"
+        )
+        val tempFile = java.io.File.createTempFile("slidenotes_import_", ".pptx")
+        try {
+            tempFile.writeBytes(pptxBytes)
+            val fromLocal = PresentationLoader.loadFromFile(
+                file = tempFile,
+                displayTitle = "Kardiyoloji Ders 3",
+                sourceUri = tempFile.toURI().toString()
+            )
+            assertEquals(fromStream.id, fromLocal.id)
+            assertEquals("Kardiyoloji Ders 3", fromLocal.title)
+            assertEquals(PresentationFormat.PPTX, fromLocal.format)
+            assertEquals(fromStream.slides.size, fromLocal.slides.size)
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun recentDocumentBackwardCompatibleWithoutLocalFilePath() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacyJson = """{"documentId":"abc123","title":"Eski Sunum","uriString":"content://wa/1","format":"PPTX","slideCount":12,"lastOpenedEpochMs":1000}"""
+        val decoded = json.decodeFromString<RecentDocument>(legacyJson)
+        assertEquals("abc123", decoded.documentId)
+        assertNull(decoded.localFilePath)
+
+        val withLocal = decoded.copy(localFilePath = "/data/user/0/com.slidenotes.app/files/imported_docs/abc123.pptx")
+        val roundTripped = json.decodeFromString<RecentDocument>(json.encodeToString(RecentDocument.serializer(), withLocal))
+        assertEquals(withLocal.localFilePath, roundTripped.localFilePath)
+    }
+
     private fun buildSampleMultiSlidePpt(slideCount: Int): ByteArray {
         fun record(verInst: Int, recType: Int, body: ByteArray): ByteArray {
             val out = ByteArray(8 + body.size)
