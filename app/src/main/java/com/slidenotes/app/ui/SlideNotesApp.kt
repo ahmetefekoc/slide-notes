@@ -236,28 +236,31 @@ fun SlideNotesApp(
             try {
                 when (action) {
                     "UPLOAD" -> {
-                        val (localFiles, manifest) = withContext(Dispatchers.IO) {
-                            store.collectLocalSyncFiles() to store.loadDriveManifest()
+                        val (localSources, manifest) = withContext(Dispatchers.IO) {
+                            store.collectLocalSyncSources() to store.loadDriveManifest()
                         }
-                        val res = GoogleDriveSyncManager.syncIncrementalUpload(token, localFiles, manifest)
+                        val res = GoogleDriveSyncManager.syncIncrementalUpload(token, localSources, manifest)
                         res.onSuccess { outcome ->
                             withContext(Dispatchers.IO) { store.saveDriveManifest(outcome.updatedManifest) }
                             val now = System.currentTimeMillis()
                             lastDriveSyncMs = now
                             store.setLastDriveSyncEpochMs(now)
+                            fun formatSize(bytes: Long): String {
+                                return if (bytes >= 1024L * 1024L) {
+                                    String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+                                } else {
+                                    "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+                                }
+                            }
                             driveStatusMsg = when {
                                 outcome.uploadedCount == 0 && outcome.deletedCount == 0 ->
                                     "Tüm dosyalar zaten güncel (${outcome.skippedCount} dosya)."
                                 outcome.deletedCount > 0 && outcome.uploadedCount == 0 ->
                                     "${outcome.deletedCount} silinen dosya Drive'dan temizlendi."
-                                outcome.deletedCount > 0 -> {
-                                    val kb = (outcome.uploadedBytes / 1024L).coerceAtLeast(1L)
-                                    "${outcome.uploadedCount} güncellendi ($kb KB), ${outcome.deletedCount} Drive'dan silindi."
-                                }
-                                else -> {
-                                    val kb = (outcome.uploadedBytes / 1024L).coerceAtLeast(1L)
-                                    "${outcome.uploadedCount} değişen dosya eşitlendi ($kb KB, ${outcome.skippedCount} değişmedi)."
-                                }
+                                outcome.deletedCount > 0 ->
+                                    "${outcome.uploadedCount} güncellendi (${formatSize(outcome.uploadedBytes)}), ${outcome.deletedCount} Drive'dan silindi."
+                                else ->
+                                    "${outcome.uploadedCount} değişen dosya eşitlendi (${formatSize(outcome.uploadedBytes)}, ${outcome.skippedCount} değişmedi)."
                             }
                         }.onFailure { err ->
                             if (!silent) {
@@ -266,15 +269,13 @@ fun SlideNotesApp(
                         }
                     }
                     "DOWNLOAD" -> {
-                        val res = GoogleDriveSyncManager.downloadAllIncremental(token)
+                        val res = GoogleDriveSyncManager.downloadAllIncremental(token) { name, stream ->
+                            store.applyDownloadedSyncStream(name, stream)
+                        }
                         res.onSuccess { outcome ->
                             when {
-                                outcome.files.isNotEmpty() -> {
-                                    var count = 0
+                                outcome.appliedCount > 0 -> {
                                     withContext(Dispatchers.IO) {
-                                        outcome.files.forEach { (name, bytes) ->
-                                            if (store.applyDownloadedSyncFile(name, bytes)) count++
-                                        }
                                         store.saveDriveManifest(outcome.manifest)
                                     }
                                     val now = System.currentTimeMillis()
@@ -286,7 +287,7 @@ fun SlideNotesApp(
                                     librarySortAscending = store.isLibrarySortAscending()
                                     customFolderOrder = store.getCustomFolderOrder()
                                     customDocOrder = store.getCustomDocOrder()
-                                    driveStatusMsg = "Google Drive'dan geri yüklendi ($count dosya)."
+                                    driveStatusMsg = "Google Drive'dan geri yüklendi (${outcome.appliedCount} dosya)."
                                 }
                                 outcome.legacyZipBytes != null -> {
                                     val count = withContext(Dispatchers.IO) { store.importBackupZipBytes(outcome.legacyZipBytes) }

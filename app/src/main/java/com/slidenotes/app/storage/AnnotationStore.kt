@@ -223,31 +223,51 @@ class AnnotationStore(context: Context) {
         }
     }
 
+    sealed class LocalSyncSource {
+        data class DiskFile(val file: File) : LocalSyncSource()
+        data class InMemory(val bytes: ByteArray) : LocalSyncSource()
+
+        fun byteSize(): Long = when (this) {
+            is DiskFile -> file.length()
+            is InMemory -> bytes.size.toLong()
+        }
+
+        fun openInputStream(): java.io.InputStream = when (this) {
+            is DiskFile -> file.inputStream().buffered(64 * 1024)
+            is InMemory -> bytes.inputStream()
+        }
+    }
+
     /**
-     * Collects all local syncable files keyed by Drive-safe flat names (e.g. `annotations__doc1.json`)
-     * so incremental sync can hash-compare and upload ONLY changed files!
+     * Collects all local syncable files (including imported PPT/PPTX/PDF files!) keyed by Drive-safe
+     * flat names so incremental sync can stream-hash and upload ONLY changed files without OOM.
      */
-    fun collectLocalSyncFiles(): Map<String, ByteArray> {
-        val result = LinkedHashMap<String, ByteArray>()
+    fun collectLocalSyncSources(): Map<String, LocalSyncSource> {
+        val result = LinkedHashMap<String, LocalSyncSource>()
         if (recentFile.exists() && recentFile.isFile) {
-            result["recent_documents.json"] = recentFile.readBytes()
+            result["recent_documents.json"] = LocalSyncSource.DiskFile(recentFile)
         }
         if (foldersFile.exists() && foldersFile.isFile) {
-            result["folders.json"] = foldersFile.readBytes()
+            result["folders.json"] = LocalSyncSource.DiskFile(foldersFile)
         }
         annotationsDir.listFiles()?.forEach { f ->
             if (f.isFile && f.name.endsWith(".json")) {
-                result["annotations__${f.name}"] = f.readBytes()
+                result["annotations__${f.name}"] = LocalSyncSource.DiskFile(f)
             }
         }
         userImagesDir.listFiles()?.forEach { f ->
             if (f.isFile) {
-                result["user_images__${f.name}"] = f.readBytes()
+                result["user_images__${f.name}"] = LocalSyncSource.DiskFile(f)
             }
         }
         docThumbsDir.listFiles()?.forEach { f ->
             if (f.isFile) {
-                result["doc_thumbs__${f.name}"] = f.readBytes()
+                result["doc_thumbs__${f.name}"] = LocalSyncSource.DiskFile(f)
+            }
+        }
+        importedDocsDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.length() > 0L) {
+                result["imported_docs__${f.name}"] = LocalSyncSource.DiskFile(f)
             }
         }
 
@@ -264,64 +284,91 @@ class AnnotationStore(context: Context) {
                 if (typed != null) prefsMap[k] = typed
             }
         }
-        result["prefs.json"] = json.encodeToString(prefsMap).toByteArray(Charsets.UTF_8)
+        result["prefs.json"] = LocalSyncSource.InMemory(
+            json.encodeToString(prefsMap).toByteArray(Charsets.UTF_8)
+        )
         return result
     }
 
     /**
-     * Applies a single downloaded incremental sync file back to local storage.
+     * Streams a single downloaded incremental sync file directly to disk while computing its SHA-256.
+     * Returns the lowercase SHA-256 hex string if applied, or null if skipped/invalid.
      */
-    fun applyDownloadedSyncFile(remoteName: String, data: ByteArray): Boolean {
-        if (remoteName.contains("..") || remoteName.contains("/")) return false
-        return when {
-            remoteName == "recent_documents.json" -> {
-                recentFile.writeBytes(data)
-                true
-            }
-            remoteName == "folders.json" -> {
-                foldersFile.writeBytes(data)
-                true
-            }
-            remoteName == "prefs.json" -> {
-                try {
-                    val prefsMap = json.decodeFromString<Map<String, String>>(String(data, Charsets.UTF_8))
-                    val editor = prefs.edit()
-                    prefsMap.forEach { (k, rawVal) ->
-                        when {
-                            rawVal.startsWith("B:") -> editor.putBoolean(k, rawVal.substring(2).toBoolean())
-                            rawVal.startsWith("I:") -> rawVal.substring(2).toIntOrNull()?.let { editor.putInt(k, it) }
-                            rawVal.startsWith("L:") -> rawVal.substring(2).toLongOrNull()?.let { editor.putLong(k, it) }
-                            rawVal.startsWith("S:") -> editor.putString(k, rawVal.substring(2))
-                        }
+    fun applyDownloadedSyncStream(remoteName: String, input: java.io.InputStream): String? {
+        if (remoteName.contains("..") || remoteName.contains("/")) return null
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        if (remoteName == "prefs.json") {
+            val data = input.readBytes()
+            md.update(data)
+            val ok = try {
+                val prefsMap = json.decodeFromString<Map<String, String>>(String(data, Charsets.UTF_8))
+                val editor = prefs.edit()
+                prefsMap.forEach { (k, rawVal) ->
+                    when {
+                        rawVal.startsWith("B:") -> editor.putBoolean(k, rawVal.substring(2).toBoolean())
+                        rawVal.startsWith("I:") -> rawVal.substring(2).toIntOrNull()?.let { editor.putInt(k, it) }
+                        rawVal.startsWith("L:") -> rawVal.substring(2).toLongOrNull()?.let { editor.putLong(k, it) }
+                        rawVal.startsWith("S:") -> editor.putString(k, rawVal.substring(2))
                     }
-                    editor.apply()
-                    true
-                } catch (_: Exception) {
-                    false
                 }
+                editor.apply()
+                true
+            } catch (_: Exception) {
+                false
             }
+            return if (ok) md.digest().joinToString("") { "%02x".format(it) } else null
+        }
+
+        val targetFile: File = when {
+            remoteName == "recent_documents.json" -> recentFile
+            remoteName == "folders.json" -> foldersFile
             remoteName.startsWith("annotations__") -> {
                 val fName = remoteName.removePrefix("annotations__")
-                if (fName.isNotBlank()) {
-                    File(annotationsDir, fName).writeBytes(data)
-                    true
-                } else false
+                if (fName.isBlank()) return null
+                annotationsDir.mkdirs()
+                File(annotationsDir, fName)
             }
             remoteName.startsWith("user_images__") -> {
                 val fName = remoteName.removePrefix("user_images__")
-                if (fName.isNotBlank()) {
-                    File(userImagesDir, fName).writeBytes(data)
-                    true
-                } else false
+                if (fName.isBlank()) return null
+                userImagesDir.mkdirs()
+                File(userImagesDir, fName)
             }
             remoteName.startsWith("doc_thumbs__") -> {
                 val fName = remoteName.removePrefix("doc_thumbs__")
-                if (fName.isNotBlank()) {
-                    File(docThumbsDir, fName).writeBytes(data)
-                    true
-                } else false
+                if (fName.isBlank()) return null
+                docThumbsDir.mkdirs()
+                File(docThumbsDir, fName)
             }
-            else -> false
+            remoteName.startsWith("imported_docs__") -> {
+                val fName = remoteName.removePrefix("imported_docs__")
+                if (fName.isBlank()) return null
+                importedDocsDir.mkdirs()
+                File(importedDocsDir, fName)
+            }
+            else -> return null
+        }
+
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.sync_tmp")
+        return try {
+            FileOutputStream(tmpFile).buffered(64 * 1024).use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    md.update(buf, 0, read)
+                    out.write(buf, 0, read)
+                }
+            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+            md.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            tmpFile.delete()
+            null
         }
     }
 

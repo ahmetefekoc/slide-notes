@@ -39,7 +39,7 @@ data class IncrementalUploadResult(
 )
 
 data class IncrementalDownloadResult(
-    val files: Map<String, ByteArray>,
+    val appliedCount: Int,
     val manifest: Map<String, AnnotationStore.SyncedFileEntry>,
     val legacyZipBytes: ByteArray? = null
 )
@@ -132,20 +132,21 @@ object GoogleDriveSyncManager {
     }
 
     /**
-     * Incrementally uploads ONLY new or modified local files to `SlideNotes Backup` on Google Drive.
+     * Incrementally uploads ONLY new or modified local files (including imported PPT/PPTX/PDF documents)
+     * to `SlideNotes Backup` on Google Drive using memory-safe streaming I/O (supports files > 5 MB).
      * Files whose SHA-256 matches [existingManifest] are completely skipped (0 bytes transferred).
      */
     suspend fun syncIncrementalUpload(
         accessToken: String,
-        localFiles: Map<String, ByteArray>,
+        localSources: Map<String, AnnotationStore.LocalSyncSource>,
         existingManifest: Map<String, AnnotationStore.SyncedFileEntry>
     ): Result<IncrementalUploadResult> = withContext(Dispatchers.IO) {
         try {
             val folderId = findOrCreateBackupFolder(accessToken)
                 ?: return@withContext Result.failure(IllegalStateException("Drive klasörü oluşturulamadı."))
 
-            // Always reconcile against remote Drive folder so deleted notes, thumbnails & orphaned images
-            // are removed from Google Drive even if they were uploaded before this manifest!
+            // Always reconcile against remote Drive folder so deleted notes, imported docs, thumbnails
+            // & orphaned images are removed from Google Drive even if uploaded before this manifest!
             val remoteFiles = listFilesInFolder(accessToken, folderId)
             val updatedManifest = LinkedHashMap<String, AnnotationStore.SyncedFileEntry>(existingManifest)
             var uploadedCount = 0
@@ -153,8 +154,8 @@ object GoogleDriveSyncManager {
             var skippedCount = 0
             var uploadedBytes = 0L
 
-            for ((remoteName, bytes) in localFiles) {
-                val hash = sha256Hex(bytes)
+            for ((remoteName, source) in localSources) {
+                val hash = sha256Hex(source)
                 val prev = existingManifest[remoteName]
                 val remoteId = remoteFiles[remoteName]
                 if (prev != null && prev.sha256 == hash && remoteId != null) {
@@ -166,13 +167,13 @@ object GoogleDriveSyncManager {
                 }
 
                 val existingId = remoteId ?: prev?.driveFileId
-                val mimeType = if (remoteName.endsWith(".json")) "application/json" else "application/octet-stream"
+                val mimeType = mimeTypeForFileName(remoteName)
                 val finalId = if (existingId != null) {
-                    val patched = patchFileBytes(accessToken, existingId, bytes, mimeType)
+                    val patched = patchFileStream(accessToken, existingId, source, mimeType)
                     if (patched) existingId
-                    else createFileInFolder(accessToken, folderId, remoteName, bytes, mimeType)
+                    else createAndUploadFileStream(accessToken, folderId, remoteName, source, mimeType)
                 } else {
-                    createFileInFolder(accessToken, folderId, remoteName, bytes, mimeType)
+                    createAndUploadFileStream(accessToken, folderId, remoteName, source, mimeType)
                 } ?: return@withContext Result.failure(IllegalStateException("\"$remoteName\" yüklenemedi."))
 
                 updatedManifest[remoteName] = AnnotationStore.SyncedFileEntry(
@@ -180,20 +181,20 @@ object GoogleDriveSyncManager {
                     driveFileId = finalId
                 )
                 uploadedCount++
-                uploadedBytes += bytes.size
+                uploadedBytes += source.byteSize()
             }
 
             // Delete ANY remote file in `SlideNotes Backup` that no longer exists locally
-            // (deleted notes' annotations, deleted thumbnails `doc_thumbs__*.png`, orphaned `user_images__*`, legacy zip)
+            // (deleted notes' annotations, imported_docs__*, doc_thumbs__*, orphaned user_images__*, legacy zip)
             val deletedIds = HashSet<String>()
             for ((remoteName, remoteId) in remoteFiles) {
-                if (remoteName !in localFiles && deletedIds.add(remoteId)) {
+                if (remoteName !in localSources && deletedIds.add(remoteId)) {
                     deleteDriveFile(accessToken, remoteId)
                     updatedManifest.remove(remoteName)
                     deletedCount++
                 }
             }
-            val manifestOrphans = updatedManifest.keys.filter { it !in localFiles }
+            val manifestOrphans = updatedManifest.keys.filter { it !in localSources }
             for (orphanKey in manifestOrphans) {
                 val oldId = updatedManifest.remove(orphanKey)?.driveFileId
                 if (!oldId.isNullOrBlank() && deletedIds.add(oldId)) {
@@ -217,101 +218,159 @@ object GoogleDriveSyncManager {
     }
 
     /**
-     * Downloads all incremental sync files from `SlideNotes Backup` on Google Drive.
+     * Streams all incremental sync files from `SlideNotes Backup` directly to [onFileStream]
+     * so large PPT/PPTX/PDF files are written straight to disk without exhausting heap memory.
      * Falls back to legacy `slidenotes_sync_backup.zip` if no individual files exist yet.
      */
-    suspend fun downloadAllIncremental(accessToken: String): Result<IncrementalDownloadResult> =
+    suspend fun downloadAllIncremental(
+        accessToken: String,
+        onFileStream: (remoteName: String, input: java.io.InputStream) -> String?
+    ): Result<IncrementalDownloadResult> =
         withContext(Dispatchers.IO) {
             try {
                 val folderId = findFolder(accessToken, BACKUP_FOLDER_NAME)
-                    ?: return@withContext Result.success(IncrementalDownloadResult(emptyMap(), emptyMap(), null))
+                    ?: return@withContext Result.success(IncrementalDownloadResult(0, emptyMap(), null))
 
                 val remoteFiles = listFilesInFolder(accessToken, folderId)
                 if (remoteFiles.isEmpty()) {
-                    return@withContext Result.success(IncrementalDownloadResult(emptyMap(), emptyMap(), null))
+                    return@withContext Result.success(IncrementalDownloadResult(0, emptyMap(), null))
                 }
 
                 val incrementalEntries = remoteFiles.filterKeys { it != LEGACY_ZIP_NAME }
                 if (incrementalEntries.isEmpty() && remoteFiles.containsKey(LEGACY_ZIP_NAME)) {
                     val zipId = remoteFiles[LEGACY_ZIP_NAME]!!
                     val zipBytes = downloadFileBytes(accessToken, zipId)
-                    return@withContext Result.success(IncrementalDownloadResult(emptyMap(), emptyMap(), zipBytes))
+                    return@withContext Result.success(IncrementalDownloadResult(0, emptyMap(), zipBytes))
                 }
 
-                val downloaded = LinkedHashMap<String, ByteArray>()
+                var appliedCount = 0
                 val manifest = LinkedHashMap<String, AnnotationStore.SyncedFileEntry>()
                 for ((name, fileId) in incrementalEntries) {
-                    val bytes = downloadFileBytes(accessToken, fileId) ?: continue
-                    downloaded[name] = bytes
-                    manifest[name] = AnnotationStore.SyncedFileEntry(
-                        sha256 = sha256Hex(bytes),
-                        driveFileId = fileId
-                    )
+                    val sha = downloadFileStream(accessToken, fileId) { input ->
+                        onFileStream(name, input)
+                    }
+                    if (!sha.isNullOrBlank()) {
+                        appliedCount++
+                        manifest[name] = AnnotationStore.SyncedFileEntry(
+                            sha256 = sha,
+                            driveFileId = fileId
+                        )
+                    }
                 }
 
-                Result.success(IncrementalDownloadResult(downloaded, manifest, null))
+                Result.success(IncrementalDownloadResult(appliedCount, manifest, null))
             } catch (e: Exception) {
                 Result.failure(e)
             }
         }
 
-    private fun patchFileBytes(
+    private fun mimeTypeForFileName(fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".json") -> "application/json"
+            lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".pptx") -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            lower.endsWith(".ppt") -> "application/vnd.ms-powerpoint"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun patchFileStream(
         accessToken: String,
         fileId: String,
-        bytes: ByteArray,
+        source: AnnotationStore.LocalSyncSource,
         mimeType: String
     ): Boolean {
+        val size = source.byteSize()
         val url = URL("https://www.googleapis.com/upload/drive/v3/files/$fileId?uploadType=media")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "PATCH"
             doOutput = true
-            connectTimeout = 12000
-            readTimeout = 25000
+            connectTimeout = 15000
+            readTimeout = 120000
+            if (size >= 0L) {
+                setFixedLengthStreamingMode(size)
+            } else {
+                setChunkedStreamingMode(64 * 1024)
+            }
             setRequestProperty("Authorization", "Bearer $accessToken")
             setRequestProperty("Content-Type", mimeType)
         }
         return try {
-            conn.outputStream.use { it.write(bytes) }
+            conn.outputStream.use { out ->
+                source.openInputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                    }
+                    out.flush()
+                }
+            }
             conn.responseCode in 200..299
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun createFileInFolder(
+    /**
+     * Two-step streaming upload (metadata POST -> media PATCH) that avoids Google Drive's
+     * 5 MB multipart limit and streams arbitrary-size PPT/PPTX/PDF files with constant memory.
+     */
+    private fun createAndUploadFileStream(
         accessToken: String,
         folderId: String,
         fileName: String,
-        bytes: ByteArray,
+        source: AnnotationStore.LocalSyncSource,
         mimeType: String
     ): String? {
-        val boundary = "slidenotes_inc_${System.currentTimeMillis()}"
-        val safeName = fileName.replace("\"", "")
-        val metadata = """{"name":"$safeName","parents":["$folderId"]}"""
-        val body = ByteArrayOutputStream().apply {
-            write("--$boundary\r\n".toByteArray())
-            write("Content-Type: application/json; charset=UTF-8\r\n\r\n".toByteArray())
-            write(metadata.toByteArray(Charsets.UTF_8))
-            write("\r\n--$boundary\r\n".toByteArray())
-            write("Content-Type: $mimeType\r\n\r\n".toByteArray())
-            write(bytes)
-            write("\r\n--$boundary--\r\n".toByteArray())
-        }.toByteArray()
-
-        val url = URL("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val safeName = fileName.replace("\\", "").replace("\"", "")
+        val metadata = """{"name":"$safeName","parents":["$folderId"],"mimeType":"$mimeType"}"""
+        val metaUrl = URL("https://www.googleapis.com/drive/v3/files?fields=id")
+        val metaConn = (metaUrl.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 12000
-            readTimeout = 25000
+            connectTimeout = 15000
+            readTimeout = 30000
             setRequestProperty("Authorization", "Bearer $accessToken")
-            setRequestProperty("Content-Type", "multipart/related; boundary=$boundary")
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        }
+        val createdId = try {
+            metaConn.outputStream.use { it.write(metadata.toByteArray(Charsets.UTF_8)) }
+            if (metaConn.responseCode in 200..299) {
+                val resp = metaConn.inputStream.bufferedReader().use { it.readText() }
+                json.parseToJsonElement(resp).jsonObject["id"]?.jsonPrimitive?.content
+            } else null
+        } finally {
+            metaConn.disconnect()
+        } ?: return null
+
+        val uploaded = patchFileStream(accessToken, createdId, source, mimeType)
+        if (!uploaded) {
+            deleteDriveFile(accessToken, createdId)
+            return null
+        }
+        return createdId
+    }
+
+    private fun <T> downloadFileStream(
+        accessToken: String,
+        fileId: String,
+        consumer: (java.io.InputStream) -> T
+    ): T? {
+        val url = URL("https://www.googleapis.com/drive/v3/files/$fileId?alt=media")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15000
+            readTimeout = 120000
+            setRequestProperty("Authorization", "Bearer $accessToken")
         }
         return try {
-            conn.outputStream.use { it.write(body) }
             if (conn.responseCode in 200..299) {
-                val resp = conn.inputStream.bufferedReader().use { it.readText() }
-                json.parseToJsonElement(resp).jsonObject["id"]?.jsonPrimitive?.content
+                conn.inputStream.buffered(64 * 1024).use { consumer(it) }
             } else null
         } finally {
             conn.disconnect()
@@ -322,8 +381,8 @@ object GoogleDriveSyncManager {
         val url = URL("https://www.googleapis.com/drive/v3/files/$fileId?alt=media")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 12000
-            readTimeout = 25000
+            connectTimeout = 15000
+            readTimeout = 120000
             setRequestProperty("Authorization", "Bearer $accessToken")
         }
         return try {
@@ -438,8 +497,16 @@ object GoogleDriveSyncManager {
         }
     }
 
-    private fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
+    private fun sha256Hex(source: AnnotationStore.LocalSyncSource): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        source.openInputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                md.update(buf, 0, read)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 }
