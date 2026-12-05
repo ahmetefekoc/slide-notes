@@ -56,13 +56,26 @@
                 <data android:mimeType="application/pdf" />
             </intent-filter>
 
-            <!-- Share (ACTION_SEND) .pptx / .ppt / .pdf directly from WhatsApp or other apps -->
+            <!-- Share (ACTION_SEND) single .pptx / .ppt / .pdf from Samsung Notes, WhatsApp, Files, etc. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" />
                 <data android:mimeType="application/vnd.ms-powerpoint" />
                 <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+
+            <!-- Share multiple (ACTION_SEND_MULTIPLE) PDFs / presentations (e.g. Samsung Notes batch PDF export) -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" />
+                <data android:mimeType="application/vnd.ms-powerpoint" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="*/*" />
             </intent-filter>
 
             <!-- Fallback by file extension -->

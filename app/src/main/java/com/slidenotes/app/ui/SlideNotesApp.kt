@@ -172,6 +172,13 @@ private data class PendingExternalImport(
     val suggestedFolderId: String?
 )
 
+private data class PendingBatchExternalImport(
+    val batchId: Long,
+    val items: List<PendingExternalImport>,
+    val skippedCount: Int,
+    val suggestedFolderId: String?
+)
+
 @Composable
 fun SlideNotesApp(
     incomingRequest: IncomingDocumentRequest? = null,
@@ -185,9 +192,10 @@ fun SlideNotesApp(
     val openTabs = remember { mutableStateListOf<Presentation>() }
     var activeTabIndex by remember { mutableIntStateOf(-1) }
 
-    // Tracks external files (e.g. from WhatsApp) opened in preview before "Nota Ekle"
+    // Tracks external files (e.g. from Samsung Notes / WhatsApp) opened in preview before "Nota Ekle"
     val unsavedExternalDocs = remember { mutableStateMapOf<String, PendingExternalImport>() }
     var importDialogTarget by remember { mutableStateOf<PendingExternalImport?>(null) }
+    var batchImportDialogTarget by remember { mutableStateOf<PendingBatchExternalImport?>(null) }
     var importNoticeMessage by remember { mutableStateOf<String?>(null) }
 
     var isLoading by remember { mutableStateOf(false) }
@@ -584,6 +592,176 @@ fun SlideNotesApp(
     }
 
     /**
+     * Handles single or multiple shared documents (e.g. Samsung Notes batch PDF share via ACTION_SEND_MULTIPLE).
+     * Stages every readable file into pending_imports immediately while content:// URI permissions are valid.
+     */
+    fun openExternalIncomingUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            openExternalIncomingUri(uris.first())
+            return
+        }
+        scope.launch {
+            isLoading = true
+            errorMessage = null
+            try {
+                val (stagedItems, skippedCount) = withContext(Dispatchers.IO) {
+                    val items = mutableListOf<PendingExternalImport>()
+                    var skipped = 0
+                    for (uri in uris) {
+                        try {
+                            val fileName = resolveDisplayName(context, uri)
+                            val uniqueDocId = "doc_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            if (bytes == null || bytes.isEmpty()) {
+                                skipped++
+                                continue
+                            }
+                            val pres = PresentationLoader.loadFromBytes(
+                                bytes = bytes,
+                                fileName = fileName,
+                                sourceUri = uri.toString(),
+                                pdfCacheDir = store.pdfCacheDir,
+                                overrideDocumentId = uniqueDocId
+                            )
+                            val stagedFile = store.stagePendingImportFile(pres.id, pres.format, bytes)
+                            items.add(
+                                PendingExternalImport(
+                                    documentId = pres.id,
+                                    defaultTitle = pres.title,
+                                    format = pres.format,
+                                    slideCount = pres.slides.size,
+                                    pendingFilePath = stagedFile.absolutePath,
+                                    sourceUriString = uri.toString(),
+                                    suggestedFolderId = selectedFolderId
+                                )
+                            )
+                        } catch (_: Exception) {
+                            skipped++
+                        }
+                    }
+                    items to skipped
+                }
+
+                if (stagedItems.isEmpty()) {
+                    errorMessage = "Paylaşılan dosyalar okunamadı veya desteklenmeyen formatta."
+                } else {
+                    batchImportDialogTarget = PendingBatchExternalImport(
+                        batchId = System.currentTimeMillis(),
+                        items = stagedItems,
+                        skippedCount = skippedCount,
+                        suggestedFolderId = selectedFolderId
+                    )
+                }
+            } catch (e: Exception) {
+                errorMessage = e.message ?: "Paylaşılan belgeler hazırlanırken bir hata oluştu."
+            } finally {
+                isLoading = false
+            }
+        }
+    }
+
+    fun cancelBatchExternalImport(items: List<PendingExternalImport>) {
+        batchImportDialogTarget = null
+        scope.launch(Dispatchers.IO) {
+            items.forEach { store.deletePendingImportFile(it.pendingFilePath) }
+        }
+    }
+
+    fun commitBatchExternalImport(
+        items: List<PendingExternalImport>,
+        removedItems: List<PendingExternalImport>,
+        chosenFolderId: String?
+    ) {
+        if (items.isEmpty()) {
+            cancelBatchExternalImport(removedItems)
+            return
+        }
+        scope.launch {
+            isLoading = true
+            errorMessage = null
+            try {
+                val savedPairs = withContext(Dispatchers.IO) {
+                    removedItems.forEach { store.deletePendingImportFile(it.pendingFilePath) }
+                    val committed = mutableListOf<Pair<PendingExternalImport, File>>()
+                    val baseTime = System.currentTimeMillis()
+                    items.forEachIndexed { idx, pending ->
+                        val savedFile = store.commitPendingImportFile(
+                            documentId = pending.documentId,
+                            format = pending.format,
+                            pendingFilePath = pending.pendingFilePath
+                        )
+                        if (savedFile != null) {
+                            val savedUriString = Uri.fromFile(savedFile).toString()
+                            store.recordRecentDocument(
+                                doc = RecentDocument(
+                                    documentId = pending.documentId,
+                                    title = pending.defaultTitle,
+                                    uriString = savedUriString,
+                                    format = pending.format.name,
+                                    slideCount = pending.slideCount,
+                                    lastOpenedEpochMs = baseTime + idx,
+                                    hasAnnotations = store.hasAnnotations(pending.documentId),
+                                    folderId = chosenFolderId,
+                                    localFilePath = savedFile.absolutePath,
+                                    isTrashed = false,
+                                    trashedAtEpochMs = null
+                                ),
+                                preserveFolderIfNull = false
+                            )
+                            committed.add(pending to savedFile)
+                        }
+                    }
+                    committed
+                }
+
+                batchImportDialogTarget = null
+                selectedFolderId = chosenFolderId
+                activeTabIndex = -1
+                refreshLibrary()
+                importNoticeMessage = "${savedPairs.size} belge notlarınıza eklendi."
+
+                // Generate cover thumbnails sequentially in background without hogging RAM
+                scope.launch(Dispatchers.IO) {
+                    for ((pending, savedFile) in savedPairs) {
+                        try {
+                            val pres = PresentationLoader.loadFromFile(
+                                file = savedFile,
+                                displayTitle = pending.defaultTitle,
+                                sourceUri = Uri.fromFile(savedFile).toString(),
+                                pdfCacheDir = store.pdfCacheDir,
+                                overrideDocumentId = pending.documentId
+                            )
+                            val firstSlide = pres.slides.firstOrNull() ?: continue
+                            val cache = SlideBitmapCache(pres.media, pres.pdfCachePath)
+                            try {
+                                val thumb = SlideCanvasRenderer.renderThumbnail(
+                                    slide = firstSlide,
+                                    aspectRatio = pres.aspectRatio,
+                                    slideWidthPt = pres.slideWidthPt,
+                                    bitmapCache = cache,
+                                    thumbWidthPx = 320,
+                                    userImages = emptyList()
+                                )
+                                store.saveDocumentThumbnail(pres.id, thumb)
+                                thumb.recycle()
+                            } finally {
+                                cache.clear()
+                            }
+                            withContext(Dispatchers.Main) { refreshLibrary() }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                errorMessage = e.message ?: "Belgeler notlara eklenirken bir hata oluştu."
+            } finally {
+                isLoading = false
+            }
+        }
+    }
+
+    /**
      * Opens a document chosen via the in-app "Dosya Aç" picker and saves a permanent local copy
      * inside app-private storage so it always opens directly from SlideNotes.
      */
@@ -757,7 +935,7 @@ fun SlideNotesApp(
     LaunchedEffect(incomingRequest?.requestId) {
         val req = incomingRequest ?: return@LaunchedEffect
         onConsumeIncomingRequest(req.requestId)
-        openExternalIncomingUri(req.uri)
+        openExternalIncomingUris(req.uris)
     }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -1296,6 +1474,24 @@ fun SlideNotesApp(
                     }
                 )
             }
+
+            batchImportDialogTarget?.let { batch ->
+                BatchExternalImportDialog(
+                    batch = batch,
+                    folders = folders,
+                    onCreateFolder = { name, colorArgb, parentId ->
+                        val created = store.createFolder(name, colorArgb, parentId)
+                        refreshLibrary()
+                        created
+                    },
+                    onConfirmAddAll = { selectedItems, removedItems, chosenFolderId ->
+                        commitBatchExternalImport(selectedItems, removedItems, chosenFolderId)
+                    },
+                    onCancel = {
+                        cancelBatchExternalImport(batch.items)
+                    }
+                )
+            }
         }
     }
 }
@@ -1402,7 +1598,7 @@ private fun AddExternalDocumentDialog(
                 }
 
                 Text(
-                    text = "Dosya SlideNotes içine kopyalanır; artık WhatsApp'a dönmeden doğrudan uygulamadan açabilirsiniz.",
+                    text = "Dosya SlideNotes içine kopyalanır; artık başka uygulamaya dönmeden doğrudan SlideNotes'tan açabilirsiniz.",
                     fontSize = 12.sp,
                     color = palette.textSecondary,
                     lineHeight = 17.sp
@@ -1601,6 +1797,363 @@ private fun AddExternalDocumentDialog(
         dismissButton = {
             TextButton(onClick = onViewOnly) {
                 Text("Sadece Görüntüle")
+            }
+        }
+    )
+}
+
+@Composable
+private fun BatchExternalImportDialog(
+    batch: PendingBatchExternalImport,
+    folders: List<NoteFolder>,
+    onCreateFolder: (name: String, colorArgb: Int, parentId: String?) -> NoteFolder,
+    onConfirmAddAll: (selectedItems: List<PendingExternalImport>, removedItems: List<PendingExternalImport>, folderId: String?) -> Unit,
+    onCancel: () -> Unit
+) {
+    val palette = LocalUiPalette.current
+    val selectedItems = remember(batch.batchId) {
+        mutableStateListOf<PendingExternalImport>().apply { addAll(batch.items) }
+    }
+    val removedItems = remember(batch.batchId) {
+        mutableStateListOf<PendingExternalImport>()
+    }
+    var chosenFolderId by remember(batch.batchId) { mutableStateOf(batch.suggestedFolderId) }
+    var showNewFolderRow by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+
+    val expandedFolderIds = remember(batch.batchId) {
+        mutableStateListOf<String>().apply {
+            var cur = folders.firstOrNull { it.id == batch.suggestedFolderId }?.parentFolderId
+            val visited = HashSet<String>()
+            while (cur != null && visited.add(cur)) {
+                add(cur)
+                cur = folders.firstOrNull { it.id == cur }?.parentFolderId
+            }
+        }
+    }
+
+    val visibleFolderRows = remember(folders, expandedFolderIds.toList()) {
+        val folderById = folders.associateBy { it.id }
+        val childrenByParent = folders.groupBy { f ->
+            val p = f.parentFolderId
+            if (p != null && folderById.containsKey(p)) p else null
+        }
+        val rows = mutableListOf<FolderTreeRow>()
+        val visited = HashSet<String>()
+        fun appendChildren(parentId: String?, depth: Int) {
+            val children = childrenByParent[parentId].orEmpty()
+            for (f in children) {
+                if (!visited.add(f.id)) continue
+                val hasKids = !childrenByParent[f.id].isNullOrEmpty()
+                rows.add(FolderTreeRow(folder = f, depth = depth, hasChildren = hasKids))
+                if (hasKids && f.id in expandedFolderIds) {
+                    appendChildren(f.id, depth + 1)
+                }
+            }
+        }
+        appendChildren(null, 0)
+        rows
+    }
+
+    val totalPages = selectedItems.sumOf { it.slideCount }
+
+    AlertDialog(
+        onDismissRequest = onCancel,
+        icon = {
+            Icon(
+                Icons.Default.LibraryAdd,
+                contentDescription = null,
+                tint = palette.accentBlue
+            )
+        },
+        title = {
+            Text(
+                text = "Notlara Ekle (${selectedItems.size} belge)",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 18.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    color = palette.accentBlueSoft,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Description,
+                            contentDescription = null,
+                            tint = palette.accentBlue,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "${selectedItems.size} belge • Toplam $totalPages sayfa",
+                            color = palette.accentBlue,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                if (batch.skippedCount > 0) {
+                    Text(
+                        text = "${batch.skippedCount} dosya okunamadı veya desteklenmeyen formatta olduğu için atlandı.",
+                        fontSize = 11.sp,
+                        color = Color(0xFFDC2626),
+                        lineHeight = 15.sp
+                    )
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 135.dp)
+                ) {
+                    items(selectedItems, key = { it.documentId }) { item ->
+                        val unit = if (item.format == PresentationFormat.PDF) "sayfa" else "slayt"
+                        Surface(
+                            color = palette.appBg,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, palette.hairline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Description,
+                                    contentDescription = null,
+                                    tint = palette.textSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.defaultTitle,
+                                        color = palette.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${item.format.name} • ${item.slideCount} $unit",
+                                        color = palette.textSecondary,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        selectedItems.remove(item)
+                                        removedItems.add(item)
+                                    },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Close,
+                                        contentDescription = "Listeden çıkar",
+                                        tint = palette.textSecondary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Klasör seçin",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        color = palette.textPrimary
+                    )
+                    TextButton(
+                        onClick = { showNewFolderRow = !showNewFolderRow },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            if (showNewFolderRow) "Vazgeç" else "+ Yeni Klasör",
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                if (showNewFolderRow) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = newFolderName,
+                            onValueChange = { newFolderName = it },
+                            placeholder = { Text("Klasör adı", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                if (newFolderName.isNotBlank()) {
+                                    val parentId = chosenFolderId
+                                    val created = onCreateFolder(newFolderName.trim(), 0xFF2563EB.toInt(), parentId)
+                                    if (parentId != null && parentId !in expandedFolderIds) {
+                                        expandedFolderIds.add(parentId)
+                                    }
+                                    chosenFolderId = created.id
+                                    newFolderName = ""
+                                    showNewFolderRow = false
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text("Ekle", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 170.dp)
+                ) {
+                    item {
+                        val isRootSelected = chosenFolderId == null
+                        Surface(
+                            color = if (isRootSelected) palette.accentBlueSoft else palette.appBg,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (isRootSelected) 1.5.dp else 1.dp,
+                                color = if (isRootSelected) palette.accentBlue else palette.hairline
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { chosenFolderId = null }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Home,
+                                    contentDescription = null,
+                                    tint = if (isRootSelected) palette.accentBlue else palette.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = "Ana Klasör",
+                                    color = if (isRootSelected) palette.accentBlue else palette.textPrimary,
+                                    fontWeight = if (isRootSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isRootSelected) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = palette.accentBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    items(visibleFolderRows, key = { it.folder.id }) { row ->
+                        val folder = row.folder
+                        val isSelected = chosenFolderId == folder.id
+                        val isExpanded = folder.id in expandedFolderIds
+                        Surface(
+                            color = if (isSelected) palette.accentBlueSoft else palette.appBg,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) palette.accentBlue else palette.hairline
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = (row.depth * 18).dp)
+                                .clickable { chosenFolderId = folder.id }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                if (row.hasChildren) {
+                                    IconButton(
+                                        onClick = {
+                                            if (isExpanded) expandedFolderIds.remove(folder.id)
+                                            else expandedFolderIds.add(folder.id)
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                                            contentDescription = if (isExpanded) "Alt klasörleri gizle" else "Alt klasörleri göster",
+                                            tint = palette.textSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                } else {
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Icon(
+                                    Icons.Default.Folder,
+                                    contentDescription = null,
+                                    tint = Color(folder.colorArgb),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = folder.name,
+                                    color = if (isSelected) palette.accentBlue else palette.textPrimary,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isSelected) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = palette.accentBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmAddAll(selectedItems.toList(), removedItems.toList(), chosenFolderId) },
+                enabled = selectedItems.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentBlue)
+            ) {
+                Icon(Icons.Default.LibraryAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Tümünü Ekle (${selectedItems.size})")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text("İptal")
             }
         }
     )

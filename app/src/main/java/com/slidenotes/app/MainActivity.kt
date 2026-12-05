@@ -14,7 +14,7 @@ import com.slidenotes.app.ui.SlideNotesApp
 
 data class IncomingDocumentRequest(
     val requestId: Long,
-    val uri: Uri
+    val uris: List<Uri>
 )
 
 class MainActivity : ComponentActivity() {
@@ -46,24 +46,46 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dispatchIncomingIntent(intent: Intent?) {
-        val uri = extractUri(intent) ?: return
+        val uris = extractUris(intent)
+        if (uris.isEmpty()) return
         incomingRequest = IncomingDocumentRequest(
             requestId = nextRequestId++,
-            uri = uri
+            uris = uris
         )
     }
 
-    private fun extractUri(intent: Intent?): Uri? {
-        if (intent == null) return null
-        val clipUri = intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+    private fun extractUris(intent: Intent?): List<Uri> {
+        if (intent == null) return emptyList()
+        val clipUris = buildList {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { add(it) }
+                }
+            }
+        }
         return when (intent.action) {
-            Intent.ACTION_VIEW -> intent.data ?: clipUri
-            Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(
-                intent,
-                Intent.EXTRA_STREAM,
-                Uri::class.java
-            ) ?: clipUri
-            else -> null
+            Intent.ACTION_VIEW -> {
+                val single = intent.data ?: clipUris.firstOrNull()
+                if (single != null) listOf(single) else emptyList()
+            }
+            Intent.ACTION_SEND -> {
+                val single = IntentCompat.getParcelableExtra(
+                    intent,
+                    Intent.EXTRA_STREAM,
+                    Uri::class.java
+                ) ?: clipUris.firstOrNull()
+                if (single != null) listOf(single) else emptyList()
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val streamUris = IntentCompat.getParcelableArrayListExtra(
+                    intent,
+                    Intent.EXTRA_STREAM,
+                    Uri::class.java
+                ).orEmpty()
+                (streamUris + clipUris).distinct()
+            }
+            else -> emptyList()
         }
     }
 }
